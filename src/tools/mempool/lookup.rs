@@ -211,7 +211,7 @@ impl Lookup {
         let mut answers = Vec::new();
         for server in self.servers.iter() {
             self.limiter.lock().await.tick().await;
-            match call(server.clone()).await {
+            match within(CALL_TIMEOUT, call(server.clone())).await {
                 Ok(answer) => answers.push(answer),
                 Err(e) => debug!("{e}"),
             }
@@ -228,13 +228,25 @@ impl Lookup {
         for _ in 0..self.servers.len() {
             self.limiter.lock().await.tick().await;
             let i = self.next.fetch_add(1, Ordering::Relaxed) % self.servers.len();
-            match call(self.servers[i].clone()).await {
+            match within(CALL_TIMEOUT, call(self.servers[i].clone())).await {
                 Ok(answer) => return Ok(answer),
                 Err(e) => errors.push(e),
             }
         }
         Err(errors.join("; "))
     }
+}
+
+/// Bounds a whole call. The endpoint's timeout covers the response head only, so a server
+/// that sends headers and stalls the body would otherwise hold the call, and the tip poll
+/// with it, for good.
+async fn within<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {limit:?}")))
 }
 
 async fn get_latest_block(channel: Channel) -> Result<u32, String> {
@@ -433,6 +445,21 @@ mod tests {
         assert!(block_hash(block.clone(), 3_600_001).is_err());
         let hash = vec![1; 31];
         assert!(block_hash(CompactBlock { hash, ..block }, 3_600_000).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_never_finishes_is_cut_off() {
+        // A server can send its response head and stall the body, which the endpoint's
+        // own timeout doesn't cover.
+        let stalled = within(
+            Duration::from_millis(20),
+            std::future::pending::<Result<u32, String>>(),
+        );
+        assert!(stalled.await.unwrap_err().contains("timed out"));
+        assert_eq!(
+            within(Duration::from_millis(20), async { Ok::<_, String>(7) }).await,
+            Ok(7)
+        );
     }
 
     #[tokio::test]

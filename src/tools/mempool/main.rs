@@ -62,6 +62,10 @@ const ALIVE_INTERVAL: Duration = Duration::from_secs(3600);
 /// A tx that returns this soon after `gone` is the same tx, not a new one.
 const GONE_MEMORY: Duration = Duration::from_secs(3600);
 const GAUGE_IDLE: Duration = Duration::from_secs(300);
+/// Characters of a peer's user agent we keep. Real ones are under 40.
+const USER_AGENT_KEPT: usize = 128;
+/// Confirmed blocks remembered, so one isn't counted again after its first announcer drops.
+const CONFIRMED_KEPT: usize = 200;
 /// Ask for headers with blocks this fresh. Past 160 blocks, an hour, every reply is full.
 const CHAIN_FRESH: Duration = Duration::from_secs(1800);
 /// The slowest real headers reply took 7.2 s.
@@ -494,6 +498,8 @@ struct Core {
     listener: Listener,
     peers: PeerSet,
     connected: HashMap<SocketAddr, PeerInfo>,
+    /// The latest confirmed blocks, oldest first.
+    confirmed: VecDeque<Hash>,
     txs: HashMap<String, TxEntry>,
     /// Txs marked gone in the last hour, with when and their size if fetched.
     recently_gone: HashMap<String, (Instant, Option<usize>)>,
@@ -548,6 +554,7 @@ impl Core {
             last_depth: now,
             last_alive: None,
             counts: Counts::default(),
+            confirmed: VecDeque::new(),
         }
     }
 
@@ -593,10 +600,18 @@ impl Core {
                 if self.connected.contains_key(&addr) {
                     return;
                 }
+                // pea2pea can report a drop before the messages the peer sent just ahead of
+                // it. A Version for a session that already ended would leave a peer with no
+                // connection, counted as up and silent on every poll.
+                if self.peers.closed(addr) {
+                    return;
+                }
                 self.connected.insert(
                     addr,
                     PeerInfo {
-                        user_agent: version.user_agent.0,
+                        // A user agent can fill a 2 MB message, and it goes into events and
+                        // onto gauge labels.
+                        user_agent: version.user_agent.0.chars().take(USER_AGENT_KEPT).collect(),
                         protocol_version: version.version.0,
                         start_height: version.start_height,
                         blocks: VecDeque::new(),
@@ -726,7 +741,11 @@ impl Core {
             // The second host to announce a block confirms it. One host alone, on however many
             // ports, announcing an old or invented hash, can't make the chain look alive.
             let hosts: HashSet<IpAddr> = earlier.iter().map(|(ip, _)| *ip).collect();
-            if hosts.len() == 1 && !hosts.contains(&addr.ip()) {
+            if hosts.len() == 1 && !hosts.contains(&addr.ip()) && !self.confirmed.contains(&hash) {
+                if self.confirmed.len() == CONFIRMED_KEPT {
+                    self.confirmed.pop_front();
+                }
+                self.confirmed.push_back(hash);
                 metrics::increment_counter!("chain_blocks_confirmed_total");
             }
             let peer = self.connected.get_mut(&addr).expect("looked up above");
@@ -1054,7 +1073,12 @@ impl Core {
             // An empty reply says the peer has nothing past a block we listed, so its last
             // position still holds and ages out by itself. Clearing it dropped the peer from
             // every count for a block, and the behind alert flapped.
-            Height::Unplaced if headers.headers.is_empty() => {}
+            Height::Unplaced if headers.headers.is_empty() => {
+                // Seen again now, so it doesn't age out while the peer keeps answering.
+                for position in [&mut peer.height, &mut peer.ceiling].into_iter().flatten() {
+                    position.0 = now;
+                }
+            }
             // Headers that don't link to our chain may be another chain. The old height goes.
             Height::Unplaced => (peer.height, peer.ceiling) = (None, None),
         }
@@ -1658,8 +1682,57 @@ mod tests {
         // A peer whose tip is exactly a block we listed sends nothing we can place. For that
         // one block it would leave every count, and the behind alert would flap.
         core.ask_headers(addr(A), Instant::now());
+        tokio::time::sleep(Duration::from_millis(5)).await;
         reply(&mut core, A, &[]);
-        assert_eq!(core.connected[&addr(A)].height, placed);
+        // The same height, seen again now: the reply confirms the peer is still there.
+        let kept = core.connected[&addr(A)].height.unwrap();
+        assert_eq!(kept.1, placed.unwrap().1);
+        assert!(kept.0 > placed.unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn a_version_that_arrives_after_its_drop_leaves_no_phantom_peer() {
+        let (mut core, dir) = core("phantom");
+        // pea2pea can report the drop before the messages the peer sent just ahead of it.
+        core.on_node_event(NodeEvent::Disconnected(addr(A)));
+        core.on_node_event(NodeEvent::Version(addr(A), version(3_600_000)));
+        core.on_node_event(NodeEvent::Ready(addr(A)));
+        assert!(core.connected.is_empty());
+        assert!(logged(&dir, "peer_up").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_user_agent_is_cut_to_a_sane_length() {
+        let (mut core, dir) = core("long-agent");
+        let mut long = version(3_600_000);
+        long.user_agent = VarStr("x".repeat(100_000));
+        core.on_node_event(NodeEvent::Version(addr(A), long));
+        core.on_node_event(NodeEvent::Ready(addr(A)));
+        assert_eq!(core.connected[&addr(A)].user_agent.len(), USER_AGENT_KEPT);
+        assert_eq!(
+            logged(&dir, "peer_up")[0]["user_agent"]
+                .as_str()
+                .unwrap()
+                .len(),
+            USER_AGENT_KEPT
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_is_confirmed_once_even_if_its_first_announcer_leaves() {
+        const C: &str = "192.0.2.3:8233";
+        metric("", None);
+        let (mut core, dir) = core("confirmed-once");
+        for peer in [A, B, C] {
+            up(&mut core, peer);
+        }
+        let before = counter("chain_blocks_confirmed_total");
+        announce(&mut core, A, &[0x09]);
+        announce(&mut core, B, &[0x09]);
+        core.on_node_event(NodeEvent::Disconnected(addr(A)));
+        announce(&mut core, C, &[0x09]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), before + 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -141,6 +141,12 @@ impl PeerSet {
         due
     }
 
+    /// Whether we know the peer and hold no open dial or connection to it. A message from
+    /// such a peer belongs to a session that has already ended.
+    pub fn closed(&self, addr: SocketAddr) -> bool {
+        self.state.get(&addr).is_some_and(|s| !s.open)
+    }
+
     pub fn connected(&mut self, addr: SocketAddr) {
         self.state.entry(addr).or_default().failures = 0;
     }
