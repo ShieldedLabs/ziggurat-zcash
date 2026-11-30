@@ -57,9 +57,11 @@ The listener counts its alerts in `mempool_alerts_total{rule}`, and Grafana aler
 | `chain_peer_events_total{event}` | `peer_up`, `peer_down`, `connect_failed` and `turned_away` events |
 | `chain_peer_start_height{peer,user_agent}` | each ready peer's height at its handshake, by its own word |
 | `chain_peer_height{peer,user_agent}` | each ready peer's height from its latest headers reply, NaN when it isn't known |
-| `chain_headers_total{result}` | headers requests by outcome: `at`, `at_most`, `unplaced`, `no_reply` |
+| `chain_headers_total{result}` | headers requests by outcome: `at`, `at_most`, `unplaced`, `no_reply`. A peer that drops with a request pending counts as `no_reply` |
 | `chain_block_announcements_total` | `block` events |
-| `chain_tip_height` | the tip from the lookup servers, the median of their answers |
+| `chain_tip_height` | the tip from the lookup servers, the median of their answers. Set on every tick, so the last tip stays up while the servers are down |
+| `chain_peer_height_at_most{peer,user_agent}` | the ceiling from a full headers reply, NaN otherwise. A peer far behind answers with full replies, so it has a ceiling and no height |
+| `chain_blocks_confirmed_total` | blocks a second connected peer announced. One peer alone can't move it |
 | `mempool_alerts_total{rule}` | per-tx rule alerts |
 | `mempool_fee_lookups_total{result}` | lightwalletd calls for parent txs, `ok` or `error` |
 
@@ -73,7 +75,7 @@ One line per event in `mempool-YYYYMMDD.ndjson`, with `t` (unix seconds) and `ev
 | `connect_failed` | a dial failed, and `reason` says why |
 | `turned_away` | the connection ended before the peer's verack. `start_height` is null when its version never came |
 | `height` | a ready peer answered our headers request. `height` is where its chain ends, `at_most` marks a ceiling from a full reply, and null means we couldn't place the reply. `headers` is the reply's count and `ms` is the wait |
-| `no_reply` | a headers request got no reply in 10 s |
+| `no_reply` | a headers request got no reply in 10 s, or its peer dropped with it pending (`dropped` is true) |
 | `block` | a ready peer announced a block, logged once per peer while it's in that peer's last 200, up to 50 per inv and 200 a minute. `after_ms` is the time since the first connected peer announced it |
 | `seen` | a peer announced a tx by gossip, or a snapshot showed a tx new today |
 | `snapshot` | a peer answered `mempool` with `count` ids, `bytes` of them fetched |

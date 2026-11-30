@@ -277,6 +277,7 @@ async fn run(config: Config) -> Result<(), String> {
         metrics::counter!("mempool_txs_seen_total", 0);
         metrics::counter!("mempool_txs_undecoded_total", 0);
         metrics::counter!("chain_block_announcements_total", 0);
+        metrics::counter!("chain_blocks_confirmed_total", 0);
         for result in ["at", "at_most", "unplaced", "no_reply"] {
             metrics::counter!("chain_headers_total", 0, "result" => result);
         }
@@ -431,6 +432,8 @@ struct PeerInfo {
     asked: Option<(Instant, Locator)>,
     /// The height the latest headers reply gave.
     height: Option<(Instant, u32)>,
+    /// The ceiling the latest reply gave, when it was a full reply and so no exact height.
+    ceiling: Option<(Instant, u32)>,
     ready_at: Option<Instant>,
     last_poll: Option<Instant>,
     awaiting_snapshot: Option<Instant>,
@@ -550,11 +553,7 @@ impl Core {
 
     fn on_chain(&mut self, news: ChainNews) {
         match news {
-            ChainNews::Tip(height) => {
-                self.tip = Some(height);
-                // The servers' tip, so alert rules can compare each peer's height to it.
-                metrics::gauge!("chain_tip_height", f64::from(height));
-            }
+            ChainNews::Tip(height) => self.tip = Some(height),
             ChainNews::Blocks { blocks, reset } => {
                 if reset {
                     self.chain = Chain::default();
@@ -598,6 +597,7 @@ impl Core {
                         blocks: VecDeque::new(),
                         last_headers: None,
                         asked: None,
+                        ceiling: None,
                         height: None,
                         ready_at: None,
                         last_poll: None,
@@ -638,6 +638,12 @@ impl Core {
                 }
                 match peer.as_ref().and_then(|p| p.ready_at) {
                     Some(ready_at) => {
+                        // A peer that hangs up on a headers request left it unanswered. Zebra
+                        // and Zakura do that to a request they reject.
+                        if peer.as_ref().is_some_and(|p| p.asked.is_some()) {
+                            metrics::increment_counter!("chain_headers_total", "result" => "no_reply");
+                            self.emit("no_reply", json!({ "peer": addr, "dropped": true }));
+                        }
                         let secs = now.duration_since(ready_at).as_secs();
                         self.emit("peer_down", json!({ "peer": addr, "secs": secs }));
                     }
@@ -700,13 +706,19 @@ impl Core {
             if peer.blocks.iter().any(|(h, _)| *h == hash) {
                 continue;
             }
-            let first = self
+            let earlier: Vec<Instant> = self
                 .connected
                 .values()
                 .flat_map(|p| &p.blocks)
                 .filter(|(h, _)| *h == hash)
                 .map(|(_, at)| *at)
-                .min();
+                .collect();
+            let first = earlier.iter().min().copied();
+            // The second peer to announce a block confirms it. One peer alone, announcing an
+            // old or invented hash, can't make the chain look alive.
+            if earlier.len() == 1 {
+                metrics::increment_counter!("chain_blocks_confirmed_total");
+            }
             let peer = self.connected.get_mut(&addr).expect("looked up above");
             if full {
                 peer.blocks.pop_front();
@@ -1030,6 +1042,10 @@ impl Core {
             Height::At(height) => Some((now, height)),
             _ => None,
         };
+        peer.ceiling = match found {
+            Height::AtMost(height) => Some((now, height)),
+            _ => None,
+        };
         metrics::increment_counter!("chain_headers_total", "result" => result);
         self.emit(
             "height",
@@ -1058,6 +1074,7 @@ impl Core {
                 }
                 peer.asked = None;
                 peer.height = None;
+                peer.ceiling = None;
                 silent.push(*addr);
             }
             if peer
@@ -1134,6 +1151,12 @@ impl Core {
         }
 
         metrics::gauge!("mempool_peers_connected", peers as f64);
+        // Set on every tick like the gauges beside it: a gauge idles out of the export after
+        // five minutes, and with the lookup servers down no news of the tip comes. The last
+        // tip stays up, so the alert rules can see that it stopped moving.
+        if let Some(tip) = self.tip {
+            metrics::gauge!("chain_tip_height", f64::from(tip));
+        }
         self.export_peer_snapshots(now);
         // The thresholds, so the dashboard draws them from the config.
         let rules = self.rules.config();
@@ -1221,6 +1244,18 @@ impl Core {
             metrics::gauge!(
                 "chain_peer_height",
                 height,
+                "peer" => addr.to_string(),
+                "user_agent" => peer.user_agent.clone()
+            );
+            // A full reply gives no height, only a ceiling. A peer far behind answers that way,
+            // so without this it would leave every count while it stays behind.
+            let ceiling = peer
+                .ceiling
+                .filter(|(at, _)| now.duration_since(*at) < fresh)
+                .map_or(f64::NAN, |(_, height)| f64::from(height));
+            metrics::gauge!(
+                "chain_peer_height_at_most",
+                ceiling,
                 "peer" => addr.to_string(),
                 "user_agent" => peer.user_agent.clone()
             );
@@ -1485,21 +1520,103 @@ mod tests {
         assert_eq!(after[3], 0);
     }
 
-    #[test]
-    fn the_tip_from_the_lookup_servers_is_exported_for_the_alert_rules() {
-        use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-        // Per-thread, so this test's metrics stay its own. Only the first install in the binary succeeds.
+    /// This thread's value of a metric, by name and an optional `peer` label.
+    fn metric(name: &str, peer: Option<&str>) -> Option<metrics_util::debugging::DebugValue> {
+        use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
+        // Per-thread, so each test reads its own metrics. Only the first install in the binary succeeds.
         let _ = DebuggingRecorder::per_thread().install();
-        let (mut core, dir) = core("tip-gauge");
-        core.on_chain(ChainNews::Tip(3_615_241));
-        let tip = Snapshotter::current_thread_snapshot()
-            .expect("a per-thread recorder")
+        Snapshotter::current_thread_snapshot()?
             .into_vec()
             .into_iter()
-            .find(|(key, ..)| key.key().name() == "chain_tip_height")
-            .map(|(.., value)| value);
-        assert_eq!(tip, Some(DebugValue::Gauge(3_615_241.0.into())));
+            .find(|(key, ..)| {
+                let key = key.key();
+                key.name() == name
+                    && peer
+                        .is_none_or(|p| key.labels().any(|l| l.key() == "peer" && l.value() == p))
+            })
+            .map(|(.., value)| value)
+    }
+
+    fn gauge(name: &str, peer: Option<&str>) -> Option<f64> {
+        match metric(name, peer)? {
+            metrics_util::debugging::DebugValue::Gauge(value) => Some(value.into_inner()),
+            _ => None,
+        }
+    }
+
+    fn counter(name: &str) -> u64 {
+        match metric(name, None) {
+            Some(metrics_util::debugging::DebugValue::Counter(value)) => value,
+            _ => 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tip_is_exported_on_every_tick_so_a_dead_lookup_leaves_it_up() {
+        metric("", None); // installs the recorder before the core records anything
+        let (mut core, dir) = core("tip-gauge");
+        // Gauges idle out of the export after five minutes, and news of the tip stops when
+        // the lookup servers do. The tick keeps the last tip up for the alert rules.
+        core.tip = Some(3_615_241);
+        core.on_tick();
+        assert_eq!(gauge("chain_tip_height", None), Some(3_615_241.0));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_ceiling_is_exported_so_a_peer_far_behind_stays_counted() {
+        metric("", None);
+        let (mut core, dir) = core("ceiling-gauge");
+        let headers = chain::full_reply();
+        up(&mut core, A);
+        core.on_chain(ChainNews::Blocks {
+            blocks: vec![(900, Hash::zeroed()), (500, headers[0].prev_block)],
+            reset: false,
+        });
+        core.ask_headers(addr(A), Instant::now());
+        reply(&mut core, A, &headers);
+        core.on_tick();
+        assert_eq!(gauge("chain_peer_height_at_most", Some(A)), Some(899.0));
+        assert!(gauge("chain_peer_height", Some(A)).unwrap().is_nan());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_block_counts_as_confirmed_once_when_a_second_peer_announces_it() {
+        const C: &str = "192.0.2.3:8233";
+        metric("", None);
+        let (mut core, dir) = core("confirmed");
+        for peer in [A, B, C] {
+            up(&mut core, peer);
+        }
+        // One peer alone can't move the count, whatever it invents.
+        announce(&mut core, A, &[0x01]);
+        announce(&mut core, A, &[0x02]);
+        announce(&mut core, A, &[0x03]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), 0);
+        announce(&mut core, B, &[0x02]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), 1);
+        announce(&mut core, C, &[0x02]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_drops_with_a_request_pending_is_one_no_reply() {
+        let (mut core, dir) = core("dropped-request");
+        let headers = sampled(&mut core);
+        up(&mut core, A);
+        up(&mut core, B);
+        core.ask_headers(addr(A), Instant::now());
+        reply(&mut core, A, &headers[1..2]);
+        core.ask_headers(addr(B), Instant::now());
+        // A answered and B didn't. Both drop: only B's request went unanswered.
+        core.on_node_event(NodeEvent::Disconnected(addr(A)));
+        core.on_node_event(NodeEvent::Disconnected(addr(B)));
+        let silent = logged(&dir, "no_reply");
+        assert_eq!(silent.len(), 1);
+        assert_eq!(silent[0]["peer"], B);
+        assert_eq!(silent[0]["dropped"], true);
     }
 
     /// The first testnet headers, with the first one sampled at height 100.
