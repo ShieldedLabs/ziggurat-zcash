@@ -588,6 +588,11 @@ impl Core {
         let now = Instant::now();
         match event {
             NodeEvent::Version(addr, version) => {
+                // One Version per session. A second one would replace the peer's record, which
+                // resets its block cap and turns a good session into a turned_away.
+                if self.connected.contains_key(&addr) {
+                    return;
+                }
                 self.connected.insert(
                     addr,
                     PeerInfo {
@@ -609,8 +614,12 @@ impl Core {
                 );
             }
             NodeEvent::Ready(addr) => {
-                let Some(peer) = self.connected.get_mut(&addr) else {
-                    return;
+                let Some(peer) = self
+                    .connected
+                    .get_mut(&addr)
+                    .filter(|p| p.ready_at.is_none())
+                else {
+                    return; // no Version yet, or a second Verack
                 };
                 peer.ready_at = Some(now);
                 let fields = json!({
@@ -1599,6 +1608,22 @@ mod tests {
         announce(&mut core, C, &[0x02]);
         assert_eq!(counter("chain_blocks_confirmed_total"), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_version_or_verack_on_one_session_changes_nothing() {
+        let (mut core, dir) = core("repeat-handshake");
+        up(&mut core, A);
+        announce(&mut core, A, &[0x01]);
+        let ready_at = core.connected[&addr(A)].ready_at;
+        // A peer could repeat its handshake to reset its block cap and log peer_up without end.
+        core.on_node_event(NodeEvent::Version(addr(A), version(1)));
+        core.on_node_event(NodeEvent::Ready(addr(A)));
+        let peer = &core.connected[&addr(A)];
+        assert_eq!(peer.start_height, 3_600_000);
+        assert_eq!(peer.blocks.len(), 1);
+        assert_eq!(peer.ready_at, ready_at);
+        assert_eq!(logged(&dir, "peer_up").len(), 1);
     }
 
     #[tokio::test]
