@@ -144,7 +144,11 @@ pub fn reply_height(headers: &[Header], asked: &[(u32, Hash)]) -> Height {
         Some(i) if linked && headers.len() < MAX_HEADERS => {
             Height::At(asked[i].0.saturating_add(headers.len() as u32))
         }
-        Some(i) if linked && i > 0 => Height::AtMost(asked[i - 1].0 - 1),
+        // A full reply runs MAX_HEADERS past its base. If that reaches the next block we
+        // listed, a peer on our chain would have joined it there, so this is a fork or a lie.
+        Some(i) if linked && i > 0 && asked[i].0 + (MAX_HEADERS as u32) < asked[i - 1].0 => {
+            Height::AtMost(asked[i - 1].0 - 1)
+        }
         _ => Height::Unplaced,
     }
 }
@@ -326,6 +330,12 @@ mod tests {
         let mut gap = headers.clone();
         gap[80].prev_block = hash(7);
         assert_eq!(reply_height(&gap, &asked), Height::Unplaced);
+        // 160 headers from 500 reach 660. If the next block we listed is at 600, a peer on
+        // our chain would have joined it, so this reply is a fork or a lie.
+        let near = vec![(600, hash(9)), (500, base), (100, hash(1))];
+        assert_eq!(reply_height(&headers, &near), Height::Unplaced);
+        let just = vec![(661, hash(9)), (500, base), (100, hash(1))];
+        assert_eq!(reply_height(&headers, &just), Height::AtMost(660));
         // Past the newest block there's no cap to give.
         assert_eq!(reply_height(&headers, &asked[1..]), Height::Unplaced);
     }

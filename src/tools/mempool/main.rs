@@ -660,6 +660,22 @@ impl Core {
                 if peer.is_none() && !open {
                     return;
                 }
+                if let Some(peer) = &peer {
+                    // The export keeps a gauge's last value for five minutes. A peer that
+                    // has gone must not stay counted, least of all as behind by an old ceiling.
+                    for name in [
+                        "chain_peer_height",
+                        "chain_peer_height_at_most",
+                        "chain_peer_start_height",
+                    ] {
+                        metrics::gauge!(
+                            name,
+                            f64::NAN,
+                            "peer" => addr.to_string(),
+                            "user_agent" => peer.user_agent.clone()
+                        );
+                    }
+                }
                 match peer.as_ref().and_then(|p| p.ready_at) {
                     Some(ready_at) => {
                         // A peer that hangs up on a headers request left it unanswered. Zebra
@@ -1108,9 +1124,10 @@ impl Core {
                 if now.duration_since(*sent) < HEADERS_REPLY {
                     continue;
                 }
+                // The position stays and ages out by itself. A Zebra peer exactly on a block
+                // we listed may answer with silence, and clearing it here dropped a halted
+                // peer from the counts each time the chain's distance hit a listed offset.
                 peer.asked = None;
-                peer.height = None;
-                peer.ceiling = None;
                 silent.push(*addr);
             }
             if peer
@@ -1671,7 +1688,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reply_we_cannot_place_leaves_the_last_position_to_age_out() {
+    async fn an_empty_reply_keeps_the_last_position_and_refreshes_its_time() {
         let (mut core, _dir) = core("unplaced-keeps");
         let headers = sampled(&mut core);
         up(&mut core, A);
@@ -1732,6 +1749,29 @@ mod tests {
         core.on_node_event(NodeEvent::Disconnected(addr(A)));
         announce(&mut core, C, &[0x09]);
         assert_eq!(counter("chain_blocks_confirmed_total"), before + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_peers_gauges_go_to_nan_at_once() {
+        metric("", None);
+        let (mut core, dir) = core("drop-gauges");
+        let headers = sampled(&mut core);
+        up(&mut core, A);
+        core.ask_headers(addr(A), Instant::now());
+        reply(&mut core, A, &headers[1..2]);
+        core.on_tick();
+        assert_eq!(gauge("chain_peer_height", Some(A)), Some(101.0));
+        // The export keeps a gauge's last value for five minutes. A peer that has gone
+        // must not stay counted, least of all as behind by an old ceiling.
+        core.on_node_event(NodeEvent::Disconnected(addr(A)));
+        for name in [
+            "chain_peer_height",
+            "chain_peer_height_at_most",
+            "chain_peer_start_height",
+        ] {
+            assert!(gauge(name, Some(A)).unwrap().is_nan(), "{name}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1846,7 +1886,8 @@ mod tests {
         core.on_tick();
         core.on_tick();
         assert_eq!(logged(&dir, "no_reply").len(), 1);
-        assert_eq!(core.connected[&addr(A)].height, None);
+        // Silence keeps the last position, which ages out by itself after two poll intervals.
+        assert_eq!(core.connected[&addr(A)].height.map(|(_, h)| h), Some(101));
         // A reply that comes after that answers nothing.
         reply(&mut core, A, &headers[1..2]);
         assert_eq!(logged(&dir, "height").len(), 1);

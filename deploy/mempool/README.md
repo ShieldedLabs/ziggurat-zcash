@@ -92,7 +92,7 @@ Every `headers_poll_secs` the listener asks each ready peer for headers, on the 
 
 Each poll asks every server for its tip and takes the median, if most of the servers are within 100 blocks of it. So list at least three servers: with two, one that is stuck stops the headers requests. When the tip moves more than 100 blocks between polls, the listener drops its blocks and fetches a new set.
 
-A Zebra peer may send nothing when its tip is exactly the newest listed block it has, which logs a `no_reply`. A reply that comes after its `no_reply` and after the next request is read as the answer to that request.
+A Zebra peer may send nothing when its tip is exactly the newest listed block it has, which logs a `no_reply`. Its last height or ceiling stays for two poll intervals, so it isn't lost for that one block. A full reply that would run past the next listed block is a fork or a lie and gives no ceiling. A dropped peer's three gauges go to NaN at once. A reply that comes after its `no_reply` and after the next request is read as the answer to that request.
 
 ## Fees
 

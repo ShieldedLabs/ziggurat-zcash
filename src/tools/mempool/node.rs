@@ -1,5 +1,5 @@
 //! The P2P side: handshakes with `relay: true`, answers peer requests, and forwards
-//! inv, tx and notfound messages to the core.
+//! inv, tx, notfound and headers messages to the core.
 
 use std::{io, net::SocketAddr};
 
