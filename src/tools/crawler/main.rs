@@ -391,12 +391,19 @@ async fn main() {
         // Gossip first, so a reader that waits for a complete run record finds every file.
         // shortcut: a killed run loses its gossip, write it each interval if that matters.
         let gossip = crawler_clone.known_network.gossip.read();
-        match write_gossip(&gossip, dir, run_start) {
-            Ok(path) => info!("gossip written to {}", path.display()),
-            Err(e) => error!("couldn't write gossip to {}: {}", dir.display(), e),
-        }
+        let gossip_written = match write_gossip(&gossip, dir, run_start) {
+            Ok(path) => {
+                info!("gossip written to {}", path.display());
+                true
+            }
+            Err(e) => {
+                error!("couldn't write gossip to {}: {}", dir.display(), e);
+                false
+            }
+        };
         drop(gossip);
-        write_census(&census, dir, run_start, finished);
+        // A complete run record promises every file is there.
+        write_census(&census, dir, run_start, finished && gossip_written);
     }
 
     // Print out summary of network metrics.

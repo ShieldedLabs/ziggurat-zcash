@@ -26,6 +26,8 @@ const MAX_GOSSIP_PER_SOURCE: usize = 5_000;
 /// Gossip entries kept in all, about 160 MB. The per-source cap alone lets one host
 /// with many ports fill memory, since every ip:port is its own source.
 const MAX_GOSSIP_TOTAL: usize = 2_000_000;
+/// Gossip entries kept from one host over all its ports: four full sources' worth.
+const MAX_GOSSIP_PER_HOST: usize = 4 * MAX_GOSSIP_PER_SOURCE;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum ConnectionState {
@@ -88,12 +90,17 @@ pub enum Retry {
 }
 
 impl KnownNode {
-    /// Records a TCP connect. It clears the reason of an older failure, so a node refused
-    /// once and connected now doesn't export the old reason as its latest.
+    /// A dial is about to start. It clears the reason of an older failure, so the exported
+    /// reason is this attempt's. Cleared here and not at the connect: a peer that accepts
+    /// and closes at once can have its close recorded before the connect call returns.
+    pub fn dial_started(&mut self) {
+        self.last_failure = None;
+    }
+
+    /// Records a TCP connect.
     pub fn tcp_connected(&mut self, at: Instant) {
         self.connection_failures = 0;
         self.last_connected = Some(at);
-        self.last_failure = None;
     }
 
     /// Records a Version message that says `theirs` and arrived at `ours`.
@@ -173,6 +180,13 @@ impl KnownNetwork {
     fn add_gossip_capped(&self, source: SocketAddr, addrs: &[NetworkAddr], total_cap: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut gossip = self.gossip.write(); // the count only changes under this lock
+                                              // Every ip:port is its own source, so one host on many ports would otherwise take
+                                              // the whole total and every later source would be turned away.
+        let mut host_held: usize = gossip
+            .iter()
+            .filter(|(from, _)| from.ip() == source.ip())
+            .map(|(_, known)| known.len())
+            .sum();
         let known = gossip.entry(source).or_default();
         for addr in addrs {
             let new = GossipedAddr {
@@ -180,7 +194,9 @@ impl KnownNetwork {
                 last_seen: addr.last_seen.map_or(0, |time| time.unix_timestamp()),
             };
             let under_total = self.gossip_held.load(Relaxed) < total_cap;
-            let room = known.len() < MAX_GOSSIP_PER_SOURCE && under_total;
+            let room = known.len() < MAX_GOSSIP_PER_SOURCE
+                && host_held < MAX_GOSSIP_PER_HOST
+                && under_total;
             if !under_total && !known.contains_key(&addr.addr) {
                 self.gossip_refused.store(true, Relaxed);
             }
@@ -189,6 +205,7 @@ impl KnownNetwork {
                 .map_or(room, |old| new.last_seen > old.last_seen);
             if keep && known.insert(addr.addr, new).is_none() {
                 self.gossip_held.fetch_add(1, Relaxed);
+                host_held += 1;
             }
         }
     }
@@ -376,17 +393,51 @@ mod tests {
     }
 
     #[test]
-    fn a_new_connect_clears_the_reason_of_an_older_failure() {
+    fn a_new_dial_clears_the_old_reason_and_a_connect_keeps_a_fresh_one() {
         let mut node = KnownNode {
             connection_failures: 2,
             last_failure: Some("Connection refused".into()),
             ..Default::default()
         };
+        node.dial_started();
+        assert_eq!(node.last_failure, None);
+        // A peer that accepts and closes at once can have its close recorded before the
+        // connect call returns. That reason is this attempt's, and stays.
+        node.last_failure = Some("closed before Version".into());
         let at = Instant::now();
         node.tcp_connected(at);
-        assert_eq!(node.last_failure, None);
+        assert_eq!(node.last_failure.as_deref(), Some("closed before Version"));
         assert_eq!(node.connection_failures, 0);
         assert_eq!(node.last_connected, Some(at));
+    }
+
+    #[test]
+    fn one_host_on_many_ports_cannot_fill_the_gossip_file() {
+        let network = KnownNetwork::default();
+        let batch = |port: u16| -> Vec<NetworkAddr> {
+            (0..MAX_GOSSIP_PER_SOURCE as u32)
+                .map(|n| {
+                    let ip = std::net::Ipv4Addr::from(u32::from(port) << 16 | n);
+                    NetworkAddr::new(SocketAddr::from((ip, 1)))
+                })
+                .collect()
+        };
+        for port in 1..=6 {
+            network.add_gossip(SocketAddr::from(([192, 0, 2, 1], port)), &batch(port));
+        }
+        let held: usize = network
+            .gossip
+            .read()
+            .values()
+            .map(|known| known.len())
+            .sum();
+        assert_eq!(held, MAX_GOSSIP_PER_HOST);
+        // Another host still has its own room.
+        network.add_gossip(SocketAddr::from(([192, 0, 2, 2], 1)), &batch(9)[..10]);
+        assert_eq!(
+            network.gossip.read()[&SocketAddr::from(([192, 0, 2, 2], 1))].len(),
+            10
+        );
     }
 
     #[test]

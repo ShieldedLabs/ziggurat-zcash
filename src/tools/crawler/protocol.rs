@@ -64,6 +64,9 @@ impl Crawler {
         trace!(parent: self.node().span(), "attempting to connect to {}", addr);
 
         let timestamp = Instant::now();
+        if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
+            known_node.dial_started();
+        }
 
         let result = self.node.connect(addr).await;
 
