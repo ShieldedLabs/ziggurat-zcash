@@ -319,7 +319,9 @@ async fn main() {
 
             if let Some(dir) = &loop_export_dir {
                 let nodes = crawler.known_network.nodes();
-                write_census(&Census::new(&nodes, zcash_tip), dir, run_start, false);
+                let mut census = Census::new(&nodes, zcash_tip);
+                census.gossip_full = crawler.known_network.gossip_full();
+                write_census(&census, dir, run_start, false);
             }
         }
     });
@@ -378,18 +380,23 @@ async fn main() {
 
     crawling_loop_task.abort();
     let _ = crawling_loop_task.await;
+    // Taken before the shutdown: closing every open connection would mark each node still
+    // in its handshake "closed before Version", and that would be our doing.
+    let nodes = crawler_clone.known_network.nodes();
     crawler_clone.node().shut_down().await;
 
-    let nodes = crawler_clone.known_network.nodes();
-    let census = Census::new(&nodes, zcash_tip);
+    let mut census = Census::new(&nodes, zcash_tip);
+    census.gossip_full = crawler_clone.known_network.gossip_full();
     if let Some(dir) = &export_dir {
-        write_census(&census, dir, run_start, finished);
+        // Gossip first, so a reader that waits for a complete run record finds every file.
         // shortcut: a killed run loses its gossip, write it each interval if that matters.
         let gossip = crawler_clone.known_network.gossip.read();
         match write_gossip(&gossip, dir, run_start) {
             Ok(path) => info!("gossip written to {}", path.display()),
             Err(e) => error!("couldn't write gossip to {}: {}", dir.display(), e),
         }
+        drop(gossip);
+        write_census(&census, dir, run_start, finished);
     }
 
     // Print out summary of network metrics.

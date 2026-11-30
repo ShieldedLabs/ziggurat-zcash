@@ -295,6 +295,8 @@ pub struct Census<'a> {
     records: Vec<CensusRecord<'a>>,
     unanswered: Vec<Unanswered<'a>>,
     funnel: Funnel<'a>,
+    /// Whether gossip was turned away at the total cap. The caller sets it from the network.
+    pub gossip_full: bool,
 }
 
 impl<'a> Census<'a> {
@@ -318,6 +320,7 @@ impl<'a> Census<'a> {
             records,
             unanswered,
             funnel: Funnel::new(nodes),
+            gossip_full: false,
         }
     }
 
@@ -335,8 +338,11 @@ impl<'a> Census<'a> {
 struct RunRecord<'a> {
     run_start: String,
     written_at: String,
-    /// Only the write at a clean exit is complete. A killed run keeps its last interval's false.
+    /// True only when a bounded run reached its duration and its census was written. A run
+    /// stopped by hand, or killed, keeps false.
     complete: bool,
+    /// True when gossiped addresses were turned away at the total cap, so the gossip file is cut.
+    gossip_full: bool,
     known: usize,
     attempted: usize,
     connected: usize,
@@ -359,6 +365,7 @@ impl Census<'_> {
             run_start: rfc3339(run_start),
             written_at: rfc3339(written_at),
             complete,
+            gossip_full: self.gossip_full,
             known: self.funnel.known,
             attempted: self.funnel.attempted,
             connected: self.funnel.connected,
@@ -695,6 +702,11 @@ mod tests {
         assert_eq!(run["known"], 2);
         assert_eq!(run["newest_version"], census.records[0].last_seen.as_str());
         assert_eq!(run["tip"], TIP.unwrap());
+        assert_eq!(run["gossip_full"], false);
+        let mut capped = Census::new(&nodes, TIP);
+        capped.gossip_full = true;
+        capped.write_run(&dir, run_start, run_start, false).unwrap();
+        assert_eq!(read()["gossip_full"], true);
 
         census
             .write_run(

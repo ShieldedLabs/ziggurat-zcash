@@ -88,6 +88,14 @@ pub enum Retry {
 }
 
 impl KnownNode {
+    /// Records a TCP connect. It clears the reason of an older failure, so a node refused
+    /// once and connected now doesn't export the old reason as its latest.
+    pub fn tcp_connected(&mut self, at: Instant) {
+        self.connection_failures = 0;
+        self.last_connected = Some(at);
+        self.last_failure = None;
+    }
+
     /// Records a Version message that says `theirs` and arrived at `ours`.
     pub fn saw_version(&mut self, theirs: OffsetDateTime, ours: OffsetDateTime) {
         self.versions += 1;
@@ -136,6 +144,9 @@ pub struct KnownNetwork {
     pub gossip: RwLock<Gossip>,
     /// Entries in `gossip`, counted as they are added, so the total cap needs no walk.
     gossip_held: std::sync::atomic::AtomicUsize,
+    /// Set once an address was turned away at the total cap, so the run record can say the
+    /// gossip file is cut. The cap is first come, first kept.
+    gossip_refused: std::sync::atomic::AtomicBool,
 }
 
 impl KnownNetwork {
@@ -168,8 +179,11 @@ impl KnownNetwork {
                 services: addr.services,
                 last_seen: addr.last_seen.map_or(0, |time| time.unix_timestamp()),
             };
-            let room =
-                known.len() < MAX_GOSSIP_PER_SOURCE && self.gossip_held.load(Relaxed) < total_cap;
+            let under_total = self.gossip_held.load(Relaxed) < total_cap;
+            let room = known.len() < MAX_GOSSIP_PER_SOURCE && under_total;
+            if !under_total && !known.contains_key(&addr.addr) {
+                self.gossip_refused.store(true, Relaxed);
+            }
             let keep = known
                 .get(&addr.addr)
                 .map_or(room, |old| new.last_seen > old.last_seen);
@@ -177,6 +191,12 @@ impl KnownNetwork {
                 self.gossip_held.fetch_add(1, Relaxed);
             }
         }
+    }
+
+    /// Whether any gossiped address was turned away at the total cap.
+    pub fn gossip_full(&self) -> bool {
+        self.gossip_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sets the node's connection state.
@@ -353,6 +373,32 @@ mod tests {
         // Then fill: the cap is 4, so 3 more fit only if the replacements weren't counted.
         network.add_gossip_capped(source, &[at(2, 100), at(3, 100), at(4, 100)], 4);
         assert_eq!(network.gossip.read()[&source].len(), 4);
+    }
+
+    #[test]
+    fn a_new_connect_clears_the_reason_of_an_older_failure() {
+        let mut node = KnownNode {
+            connection_failures: 2,
+            last_failure: Some("Connection refused".into()),
+            ..Default::default()
+        };
+        let at = Instant::now();
+        node.tcp_connected(at);
+        assert_eq!(node.last_failure, None);
+        assert_eq!(node.connection_failures, 0);
+        assert_eq!(node.last_connected, Some(at));
+    }
+
+    #[test]
+    fn the_network_says_when_gossip_was_turned_away_at_the_total_cap() {
+        let network = KnownNetwork::default();
+        let addrs: Vec<NetworkAddr> = (1..=4u32)
+            .map(|n| NetworkAddr::new(SocketAddr::from((std::net::Ipv4Addr::from(n), 1))))
+            .collect();
+        network.add_gossip_capped(SocketAddr::from(([192, 0, 2, 1], 1)), &addrs[..3], 3);
+        assert!(!network.gossip_full());
+        network.add_gossip_capped(SocketAddr::from(([192, 0, 2, 2], 1)), &addrs[3..], 3);
+        assert!(network.gossip_full());
     }
 
     #[test]
