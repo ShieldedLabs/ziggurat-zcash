@@ -70,6 +70,11 @@ const CONFIRMED_KEPT: usize = 200;
 const CHAIN_FRESH: Duration = Duration::from_secs(1800);
 /// The slowest real headers reply took 7.2 s.
 const HEADERS_REPLY: Duration = Duration::from_secs(10);
+/// A peer's last height or ceiling is exported for this long after its last answer. A halted
+/// peer on a block we listed answers with silence until the next block, and the longest gap
+/// in 25,117 post-NU7 blocks was 249 s. At one minute the behind alert resolved and fired
+/// again between blocks.
+const POSITION_FRESH: Duration = Duration::from_secs(360);
 /// The events that say what became of a connection to a peer.
 const PEER_EVENTS: [&str; 4] = ["peer_up", "peer_down", "connect_failed", "turned_away"];
 /// A peer announces one block at a time, or a few after a gap.
@@ -1288,7 +1293,7 @@ impl Core {
                 "peer" => addr.to_string(),
                 "user_agent" => peer.user_agent.clone()
             );
-            let fresh = Duration::from_secs(self.config.headers_poll_secs * 2);
+            let fresh = POSITION_FRESH;
             // NaN leaves a gap when the peer's height isn't known now.
             let height = peer
                 .height
@@ -1635,6 +1640,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_silent_peer_keeps_its_position_through_a_long_block_gap() {
+        metric("", None);
+        let (mut core, dir) = core("position-fresh");
+        let headers = chain::full_reply();
+        up(&mut core, A);
+        core.on_chain(ChainNews::Blocks {
+            blocks: vec![(900, Hash::zeroed()), (500, headers[0].prev_block)],
+            reset: false,
+        });
+        core.ask_headers(addr(A), Instant::now());
+        reply(&mut core, A, &headers);
+        let ceiling = &mut core.connected.get_mut(&addr(A)).unwrap().ceiling;
+        ceiling.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(250);
+        core.on_tick();
+        assert_eq!(gauge("chain_peer_height_at_most", Some(A)), Some(899.0));
+        let ceiling = &mut core.connected.get_mut(&addr(A)).unwrap().ceiling;
+        ceiling.as_mut().unwrap().0 = Instant::now() - POSITION_FRESH;
+        core.on_tick();
+        assert!(gauge("chain_peer_height_at_most", Some(A))
+            .unwrap()
+            .is_nan());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_block_counts_as_confirmed_once_when_a_second_peer_announces_it() {
         const C: &str = "192.0.2.3:8233";
         metric("", None);
@@ -1886,7 +1916,7 @@ mod tests {
         core.on_tick();
         core.on_tick();
         assert_eq!(logged(&dir, "no_reply").len(), 1);
-        // Silence keeps the last position, which ages out by itself after two poll intervals.
+        // Silence keeps the last position, which ages out by itself after POSITION_FRESH.
         assert_eq!(core.connected[&addr(A)].height.map(|(_, h)| h), Some(101));
         // A reply that comes after that answers nothing.
         reply(&mut core, A, &headers[1..2]);

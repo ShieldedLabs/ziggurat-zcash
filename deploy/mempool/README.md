@@ -59,7 +59,7 @@ The listener counts its alerts in `mempool_alerts_total{rule}`, and Grafana aler
 | `chain_peer_height{peer,user_agent}` | each ready peer's height from its latest headers reply, NaN when it isn't known |
 | `chain_headers_total{result}` | headers requests by outcome: `at`, `at_most`, `unplaced`, `no_reply`. A peer that drops with a request pending counts as `no_reply` |
 | `chain_block_announcements_total` | `block` events |
-| `chain_tip_height` | the tip from the lookup servers, the median of their answers. Set on every tick, so the last tip stays up while the servers are down |
+| `chain_tip_height` | the tip from the lookup servers, the plain median of their answers, with no check that most of them agree. Set on every tick, so the last tip stays up while the servers are down |
 | `chain_peer_height_at_most{peer,user_agent}` | the ceiling from a full headers reply, NaN otherwise. A peer far behind answers with full replies, so it has a ceiling and no height |
 | `chain_blocks_confirmed_total` | blocks a second connected host announced. One host alone, on any number of ports, can't move it |
 | `mempool_alerts_total{rule}` | per-tx rule alerts |
@@ -92,7 +92,7 @@ Every `headers_poll_secs` the listener asks each ready peer for headers, on the 
 
 Each poll asks every server for its tip and takes the median, if most of the servers are within 100 blocks of it. So list at least three servers: with two, one that is stuck stops the headers requests. When the tip moves more than 100 blocks between polls, the listener drops its blocks and fetches a new set.
 
-A Zebra peer may send nothing when its tip is exactly the newest listed block it has, which logs a `no_reply`. Its last height or ceiling stays for two poll intervals, so it isn't lost for that one block. A full reply that would run past the next listed block is a fork or a lie and gives no ceiling. A dropped peer's three gauges go to NaN at once. A reply that comes after its `no_reply` and after the next request is read as the answer to that request.
+A Zebra peer may send nothing when its tip is exactly the newest listed block it has, which logs a `no_reply`. Its last height or ceiling stays for 6 minutes after its last answer, which is longer than any block gap seen since NU7, so a halted peer keeps its place between blocks. A full reply that would run past the next listed block is a fork or a lie and gives no ceiling. A dropped peer's three gauges go to NaN at once. A reply that comes after its `no_reply` and after the next request is read as the answer to that request.
 
 ## Fees
 

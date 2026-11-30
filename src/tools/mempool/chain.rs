@@ -146,7 +146,11 @@ pub fn reply_height(headers: &[Header], asked: &[(u32, Hash)]) -> Height {
         }
         // A full reply runs MAX_HEADERS past its base. If that reaches the next block we
         // listed, a peer on our chain would have joined it there, so this is a fork or a lie.
-        Some(i) if linked && i > 0 && asked[i].0 + (MAX_HEADERS as u32) < asked[i - 1].0 => {
+        Some(i)
+            if linked
+                && i > 0
+                && asked[i].0.saturating_add(MAX_HEADERS as u32) < asked[i - 1].0 =>
+        {
             Height::AtMost(asked[i - 1].0 - 1)
         }
         _ => Height::Unplaced,

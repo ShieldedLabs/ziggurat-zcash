@@ -186,13 +186,14 @@ impl Lookup {
 
     /// The hash of the block at a height, on the server's best chain.
     pub async fn block(&self, height: u32) -> Result<Hash, String> {
-        self.first_answer(|channel| get_block(channel, height))
+        self.first_answer(|channel| within(CALL_TIMEOUT, get_block(channel, height)))
             .await
     }
 
     async fn fetch(&self, txid: transaction::Hash) -> Result<Vec<i64>, String> {
         self.first_answer(|channel| async move {
-            let result = get_transaction(channel, txid).await;
+            // Counted out here, so a lookup the bound cuts off counts as an error.
+            let result = within(CALL_TIMEOUT, get_transaction(channel, txid)).await;
             metrics::increment_counter!(
                 "mempool_fee_lookups_total",
                 "result" => if result.is_ok() { "ok" } else { "error" }
@@ -228,7 +229,7 @@ impl Lookup {
         for _ in 0..self.servers.len() {
             self.limiter.lock().await.tick().await;
             let i = self.next.fetch_add(1, Ordering::Relaxed) % self.servers.len();
-            match within(CALL_TIMEOUT, call(self.servers[i].clone())).await {
+            match call(self.servers[i].clone()).await {
                 Ok(answer) => return Ok(answer),
                 Err(e) => errors.push(e),
             }
