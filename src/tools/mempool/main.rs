@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, BufRead, BufReader},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
@@ -715,17 +715,18 @@ impl Core {
             if peer.blocks.iter().any(|(h, _)| *h == hash) {
                 continue;
             }
-            let earlier: Vec<Instant> = self
+            let earlier: Vec<(IpAddr, Instant)> = self
                 .connected
-                .values()
-                .flat_map(|p| &p.blocks)
-                .filter(|(h, _)| *h == hash)
-                .map(|(_, at)| *at)
+                .iter()
+                .flat_map(|(a, p)| p.blocks.iter().map(move |b| (a.ip(), b)))
+                .filter(|(_, (h, _))| *h == hash)
+                .map(|(ip, (_, at))| (ip, *at))
                 .collect();
-            let first = earlier.iter().min().copied();
-            // The second peer to announce a block confirms it. One peer alone, announcing an
-            // old or invented hash, can't make the chain look alive.
-            if earlier.len() == 1 {
+            let first = earlier.iter().map(|(_, at)| *at).min();
+            // The second host to announce a block confirms it. One host alone, on however many
+            // ports, announcing an old or invented hash, can't make the chain look alive.
+            let hosts: HashSet<IpAddr> = earlier.iter().map(|(ip, _)| *ip).collect();
+            if hosts.len() == 1 && !hosts.contains(&addr.ip()) {
                 metrics::increment_counter!("chain_blocks_confirmed_total");
             }
             let peer = self.connected.get_mut(&addr).expect("looked up above");
@@ -1047,14 +1048,16 @@ impl Core {
             Height::AtMost(height) => ("at_most", Some(height)),
             Height::Unplaced => ("unplaced", None),
         };
-        peer.height = match found {
-            Height::At(height) => Some((now, height)),
-            _ => None,
-        };
-        peer.ceiling = match found {
-            Height::AtMost(height) => Some((now, height)),
-            _ => None,
-        };
+        match found {
+            Height::At(height) => (peer.height, peer.ceiling) = (Some((now, height)), None),
+            Height::AtMost(height) => (peer.height, peer.ceiling) = (None, Some((now, height))),
+            // An empty reply says the peer has nothing past a block we listed, so its last
+            // position still holds and ages out by itself. Clearing it dropped the peer from
+            // every count for a block, and the behind alert flapped.
+            Height::Unplaced if headers.headers.is_empty() => {}
+            // Headers that don't link to our chain may be another chain. The old height goes.
+            Height::Unplaced => (peer.height, peer.ceiling) = (None, None),
+        }
         metrics::increment_counter!("chain_headers_total", "result" => result);
         self.emit(
             "height",
@@ -1624,6 +1627,39 @@ mod tests {
         assert_eq!(peer.blocks.len(), 1);
         assert_eq!(peer.ready_at, ready_at);
         assert_eq!(logged(&dir, "peer_up").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_ports_of_one_host_cannot_confirm_a_block() {
+        const A2: &str = "192.0.2.1:8234";
+        metric("", None);
+        let (mut core, dir) = core("confirmed-hosts");
+        for peer in [A, A2, B] {
+            up(&mut core, peer);
+        }
+        let before = counter("chain_blocks_confirmed_total");
+        announce(&mut core, A, &[0x07]);
+        announce(&mut core, A2, &[0x07]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), before);
+        announce(&mut core, B, &[0x07]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), before + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_reply_we_cannot_place_leaves_the_last_position_to_age_out() {
+        let (mut core, _dir) = core("unplaced-keeps");
+        let headers = sampled(&mut core);
+        up(&mut core, A);
+        core.ask_headers(addr(A), Instant::now());
+        reply(&mut core, A, &headers[1..2]);
+        let placed = core.connected[&addr(A)].height;
+        assert!(placed.is_some());
+        // A peer whose tip is exactly a block we listed sends nothing we can place. For that
+        // one block it would leave every count, and the behind alert would flap.
+        core.ask_headers(addr(A), Instant::now());
+        reply(&mut core, A, &[]);
+        assert_eq!(core.connected[&addr(A)].height, placed);
     }
 
     #[tokio::test]

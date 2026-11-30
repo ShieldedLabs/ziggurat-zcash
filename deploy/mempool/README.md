@@ -61,7 +61,7 @@ The listener counts its alerts in `mempool_alerts_total{rule}`, and Grafana aler
 | `chain_block_announcements_total` | `block` events |
 | `chain_tip_height` | the tip from the lookup servers, the median of their answers. Set on every tick, so the last tip stays up while the servers are down |
 | `chain_peer_height_at_most{peer,user_agent}` | the ceiling from a full headers reply, NaN otherwise. A peer far behind answers with full replies, so it has a ceiling and no height |
-| `chain_blocks_confirmed_total` | blocks a second connected peer announced. One peer alone can't move it |
+| `chain_blocks_confirmed_total` | blocks a second connected host announced. One host alone, on any number of ports, can't move it |
 | `mempool_alerts_total{rule}` | per-tx rule alerts |
 | `mempool_fee_lookups_total{result}` | lightwalletd calls for parent txs, `ok` or `error` |
 
