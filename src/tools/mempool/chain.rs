@@ -1,12 +1,12 @@
-//! The chain as the lookup servers show it, and what a peer's headers reply says of its
-//! height. The servers are public, so a height is only as good as their block hashes.
+//! The chain as the lookup servers show it, and the height read from a peer's headers
+//! reply. The servers are public, so a height is only as good as their block hashes.
 
 use std::collections::BTreeMap;
 
 use ziggurat_zcash::protocol::payload::{block::Header, Hash};
 
-/// The newest sample sits this far under the tip, because older Zebra sends nothing when
-/// it has no header to add.
+/// The newest sample sits this far under the tip, because older Zebra stays silent when
+/// its chain ends at the newest sample.
 pub const TIP_MARGIN: u32 = 3;
 /// How far under the newest sample a locator reaches: dense near the tip, and back past NU7.
 pub const OFFSETS: [u32; 13] = [
@@ -70,8 +70,8 @@ pub fn median(answers: &[u32]) -> Option<u32> {
     answers.get(answers.len().saturating_sub(1) / 2).copied()
 }
 
-/// The median tip, if most of the configured servers answered near it. One stuck or false
-/// server of three can't move it.
+/// The median tip, if most of the configured servers answered near it. It holds against
+/// one stuck or false server of three.
 pub fn agreed_tip(answers: &[u32], servers: usize) -> Option<u32> {
     median(answers).filter(|tip| {
         let near = answers.iter().filter(|a| a.abs_diff(*tip) <= JUMP);
@@ -122,16 +122,18 @@ impl Tips {
 pub enum Height {
     /// The peer's chain ends here.
     At(u32),
-    /// A full reply hides the end, and the peer lacks the next newer block of the locator.
+    /// A full reply from under the next newer block of the locator. The peer's chain ends
+    /// at this height or lower.
     AtMost(u32),
-    /// The reply joins no block we asked with, or its headers don't link.
+    /// The reply starts outside the blocks we asked with, or its headers have a broken link.
     Unplaced,
 }
 
 /// Reads a reply against the locator it answers.
 pub fn reply_height(headers: &[Header], asked: &[(u32, Hash)]) -> Height {
     let Some(first) = headers.first() else {
-        // The peer has the newest block we asked with, or none of them. It doesn't say.
+        // The peer has the newest block we asked with, or none of them. An empty reply is
+        // the same in both cases.
         return Height::Unplaced;
     };
     let linked = headers.windows(2).all(|pair| {
@@ -193,7 +195,7 @@ mod tests {
 
     #[test]
     fn most_servers_must_agree_on_a_tip() {
-        // One stuck, one far too high, or one a little ahead moves nothing.
+        // The tip holds against one stuck server, one far too high, or one a little ahead.
         assert_eq!(
             agreed_tip(&[3_599_000, 3_600_000, 3_600_001], 3),
             Some(3_600_000)
@@ -206,7 +208,7 @@ mod tests {
             agreed_tip(&[3_600_090, 3_600_000, 3_600_001], 3),
             Some(3_600_001)
         );
-        // Two answers of three that agree, and two that don't.
+        // Two answers of three that agree, and two that are far apart.
         assert_eq!(agreed_tip(&[3_600_001, 3_600_000], 3), Some(3_600_000));
         assert_eq!(agreed_tip(&[3_599_000, 3_600_000], 3), None);
         assert_eq!(agreed_tip(&[1, 3_599_000, 3_600_000], 3), None);
@@ -340,7 +342,7 @@ mod tests {
         assert_eq!(reply_height(&headers, &near), Height::Unplaced);
         let just = vec![(661, hash(9)), (500, base), (100, hash(1))];
         assert_eq!(reply_height(&headers, &just), Height::AtMost(660));
-        // Past the newest block there's no cap to give.
+        // The cap is the next listed block, so a full reply from the newest one is unplaced.
         assert_eq!(reply_height(&headers, &asked[1..]), Height::Unplaced);
     }
 }

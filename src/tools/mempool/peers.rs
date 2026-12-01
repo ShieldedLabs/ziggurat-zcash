@@ -85,7 +85,7 @@ fn interleave(a: Vec<SocketAddr>, b: Vec<SocketAddr>) -> Vec<SocketAddr> {
 #[derive(Debug, Default)]
 struct PeerState {
     failures: u32,
-    /// Dialed, and the end of that dial or connection isn't heard yet.
+    /// Dialed, and still waiting to hear the end of that dial or connection.
     open: bool,
     last_end: Option<Instant>,
 }
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(dials.len(), 150);
         for times in dials.values() {
             assert!(times.windows(2).all(|t| t[1] - t[0] >= 300), "{times:?}");
-            // Nor is it forgotten.
+            // Each peer is also dialed at least 3 times.
             assert!(times.len() >= 3, "{times:?}");
         }
     }
@@ -280,10 +280,10 @@ mod tests {
             set.ended(addr(peer), at(secs));
             assert_eq!(set.due(at(secs), |_| false), next);
         }
-        // 300 s from its end at 1000, not from its dial at 0.
+        // 300 s from its end at 1000. Its dial was at 0.
         assert!(set.due(at(1299), |_| false).is_empty());
         assert_eq!(set.due(at(1300), |_| false), vec![addr(1)]);
-        // Its old failures are gone, so one more doesn't replace it.
+        // Its failure count starts again at 0, so it keeps its slot after one more.
         set.failed(addr(1));
         set.due(at(1301), |_| false);
         assert_eq!(set.targets(), &[addr(1)]);
@@ -295,7 +295,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
         assert_eq!(set.due(at(0), |_| false), vec![addr(1)]);
-        // Gone from pea2pea, but the core hasn't handled the event yet.
+        // Gone from pea2pea, and the event still waits for the core.
         assert!(set.due(at(400), |_| false).is_empty());
         set.ended(addr(1), at(405));
         assert!(set.due(at(704), |_| false).is_empty());

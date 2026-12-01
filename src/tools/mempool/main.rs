@@ -64,7 +64,7 @@ const GONE_MEMORY: Duration = Duration::from_secs(3600);
 const GAUGE_IDLE: Duration = Duration::from_secs(300);
 /// Characters of a peer's user agent we keep. Real ones are under 40.
 const USER_AGENT_KEPT: usize = 128;
-/// Confirmed blocks remembered, so one isn't counted again after its first announcer drops.
+/// Confirmed blocks remembered, so each counts once, even after its first announcer drops.
 const CONFIRMED_KEPT: usize = 200;
 /// Ask for headers with blocks this fresh. Past 160 blocks, an hour, every reply is full.
 const CHAIN_FRESH: Duration = Duration::from_secs(1800);
@@ -75,7 +75,7 @@ const HEADERS_REPLY: Duration = Duration::from_secs(10);
 /// in 25,117 post-NU7 blocks was 249 s. At one minute the behind alert resolved and fired
 /// again between blocks.
 const POSITION_FRESH: Duration = Duration::from_secs(360);
-/// The events that say what became of a connection to a peer.
+/// The events for what became of a connection to a peer.
 const PEER_EVENTS: [&str; 4] = ["peer_up", "peer_down", "connect_failed", "turned_away"];
 /// A peer announces one block at a time, or a few after a gap.
 const BLOCKS_PER_INV: usize = 50;
@@ -356,7 +356,7 @@ async fn run(config: Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The blocks at these heights, or `None` if one of them can't be had.
+/// The blocks at these heights, or `None` if the fetch of one of them fails.
 async fn fetch_blocks<F>(heights: &[u32], block: impl Fn(u32) -> F) -> Option<Locator>
 where
     F: std::future::Future<Output = Result<Hash, String>>,
@@ -380,8 +380,8 @@ enum ChainNews {
     Blocks { blocks: Locator, reset: bool },
 }
 
-/// Sends the chain tip every `TIP_INTERVAL`, and the blocks a locator needs. A failed poll
-/// keeps the last tip.
+/// Sends the chain tip every `TIP_INTERVAL`, and the blocks a locator needs. The last tip
+/// stays after a failed poll.
 async fn poll_tip(lookup: Lookup, news: mpsc::UnboundedSender<ChainNews>) {
     let mut tips = Tips::default();
     let mut interval = tokio::time::interval(TIP_INTERVAL);
@@ -439,9 +439,10 @@ struct PeerInfo {
     last_headers: Option<Instant>,
     /// The headers request that waits for its reply, and the locator it carried.
     asked: Option<(Instant, Locator)>,
-    /// The height the latest headers reply gave.
+    /// The height from the latest headers reply.
     height: Option<(Instant, u32)>,
-    /// The ceiling the latest reply gave, when it was a full reply and so no exact height.
+    /// The ceiling from the latest reply, when it was a full reply. A full reply has a
+    /// ceiling in place of a height.
     ceiling: Option<(Instant, u32)>,
     ready_at: Option<Instant>,
     last_poll: Option<Instant>,
@@ -606,8 +607,8 @@ impl Core {
                     return;
                 }
                 // pea2pea can report a drop before the messages the peer sent just ahead of
-                // it. A Version for a session that already ended would leave a peer with no
-                // connection, counted as up and silent on every poll.
+                // it. A Version for a session that already ended would leave a peer whose
+                // connection is gone, counted as up and silent on every poll.
                 if self.peers.closed(addr) {
                     return;
                 }
@@ -639,7 +640,7 @@ impl Core {
                     .get_mut(&addr)
                     .filter(|p| p.ready_at.is_none())
                 else {
-                    return; // no Version yet, or a second Verack
+                    return; // a Verack before the Version, or a second Verack
                 };
                 peer.ready_at = Some(now);
                 let fields = json!({
@@ -666,8 +667,9 @@ impl Core {
                     return;
                 }
                 if let Some(peer) = &peer {
-                    // The export keeps a gauge's last value for five minutes. A peer that
-                    // has gone must not stay counted, least of all as behind by an old ceiling.
+                    // The export keeps a gauge's last value for five minutes, so a peer that
+                    // has gone is set to NaN here and leaves the counts at once. An old
+                    // ceiling would count it as behind.
                     for name in [
                         "chain_peer_height",
                         "chain_peer_height_at_most",
@@ -759,8 +761,9 @@ impl Core {
                 .map(|(ip, (_, at))| (ip, *at))
                 .collect();
             let first = earlier.iter().map(|(_, at)| *at).min();
-            // The second host to announce a block confirms it. One host alone, on however many
-            // ports, announcing an old or invented hash, can't make the chain look alive.
+            // The second host to announce a block confirms it. An old or invented hash from
+            // one host alone, on however many ports, stays out of the count that shows the
+            // chain alive.
             let hosts: HashSet<IpAddr> = earlier.iter().map(|(ip, _)| *ip).collect();
             if hosts.len() == 1 && !hosts.contains(&addr.ip()) && !self.confirmed.contains(&hash) {
                 if self.confirmed.len() == CONFIRMED_KEPT {
@@ -1074,7 +1077,7 @@ impl Core {
         }
     }
 
-    /// Logs the height a headers reply gives. A reply to no request is ignored.
+    /// Logs the height read from a headers reply. Only a reply to a pending request is read.
     fn on_headers(&mut self, addr: SocketAddr, headers: Headers, now: Instant) {
         let Some(peer) = self.connected.get_mut(&addr) else {
             return;
@@ -1091,16 +1094,16 @@ impl Core {
         match found {
             Height::At(height) => (peer.height, peer.ceiling) = (Some((now, height)), None),
             Height::AtMost(height) => (peer.height, peer.ceiling) = (None, Some((now, height))),
-            // An empty reply says the peer has nothing past a block we listed, so its last
-            // position still holds and ages out by itself. Clearing it dropped the peer from
-            // every count for a block, and the behind alert flapped.
+            // An empty reply comes from a peer whose chain ends at a block we listed, so its
+            // last position still holds and ages out by itself. Clearing it dropped the peer
+            // from every count for a block, and the behind alert flapped.
             Height::Unplaced if headers.headers.is_empty() => {
-                // Seen again now, so it doesn't age out while the peer keeps answering.
+                // Seen again now, so it stays fresh while the peer keeps answering.
                 for position in [&mut peer.height, &mut peer.ceiling].into_iter().flatten() {
                     position.0 = now;
                 }
             }
-            // Headers that don't link to our chain may be another chain. The old height goes.
+            // Unplaced headers may be another chain. The old height goes.
             Height::Unplaced => (peer.height, peer.ceiling) = (None, None),
         }
         metrics::increment_counter!("chain_headers_total", "result" => result);
@@ -1209,9 +1212,9 @@ impl Core {
         }
 
         metrics::gauge!("mempool_peers_connected", peers as f64);
-        // Set on every tick like the gauges beside it: a gauge idles out of the export after
-        // five minutes, and with the lookup servers down no news of the tip comes. The last
-        // tip stays up, so the alert rules can see that it stopped moving.
+        // Set on every tick like the gauges beside it. A gauge idles out of the export after
+        // five minutes, and news of the tip stops while the lookup servers are down. The last
+        // tip stays up, so its halt is visible to the alert rules.
         if let Some(tip) = self.tip {
             metrics::gauge!("chain_tip_height", f64::from(tip));
         }
@@ -1294,7 +1297,7 @@ impl Core {
                 "user_agent" => peer.user_agent.clone()
             );
             let fresh = POSITION_FRESH;
-            // NaN leaves a gap when the peer's height isn't known now.
+            // NaN leaves a gap while the peer's height is stale or unset.
             let height = peer
                 .height
                 .filter(|(at, _)| now.duration_since(*at) < fresh)
@@ -1305,8 +1308,8 @@ impl Core {
                 "peer" => addr.to_string(),
                 "user_agent" => peer.user_agent.clone()
             );
-            // A full reply gives no height, only a ceiling. A peer far behind answers that way,
-            // so without this it would leave every count while it stays behind.
+            // A full reply gives a ceiling in place of a height. A peer far behind answers
+            // that way, so this gauge keeps it in the counts while it stays behind.
             let ceiling = peer
                 .ceiling
                 .filter(|(at, _)| now.duration_since(*at) < fresh)
@@ -1360,7 +1363,7 @@ impl Core {
     }
 }
 
-/// Zebra and Zakura drop a peer whose request names a version other than the negotiated one.
+/// Zebra and Zakura drop a peer that asks with a version other than the negotiated one.
 fn headers_request(hashes: Vec<Hash>, theirs: u32) -> LocatorHashes {
     LocatorHashes {
         version: ProtocolVersion(theirs.min(NU7_PROTOCOL_VERSION)),
@@ -1420,7 +1423,7 @@ mod tests {
         peer.parse().unwrap()
     }
 
-    /// A core that dials nobody, and the events it logs.
+    /// A core with an empty peer list, and the dir of the events it logs.
     fn core(name: &str) -> (Core, PathBuf) {
         let dir = std::env::temp_dir().join(format!("mempool-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1611,7 +1614,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_tip_is_exported_on_every_tick_so_a_dead_lookup_leaves_it_up() {
-        metric("", None); // installs the recorder before the core records anything
+        metric("", None); // installs the recorder before the core's first record
         let (mut core, dir) = core("tip-gauge");
         // Gauges idle out of the export after five minutes, and news of the tip stops when
         // the lookup servers do. The tick keeps the last tip up for the alert rules.
@@ -1672,7 +1675,7 @@ mod tests {
         for peer in [A, B, C] {
             up(&mut core, peer);
         }
-        // One peer alone can't move the count, whatever it invents.
+        // The count stays at 0 for one peer alone, whatever it invents.
         announce(&mut core, A, &[0x01]);
         announce(&mut core, A, &[0x02]);
         announce(&mut core, A, &[0x03]);
@@ -1690,7 +1693,7 @@ mod tests {
         up(&mut core, A);
         announce(&mut core, A, &[0x01]);
         let ready_at = core.connected[&addr(A)].ready_at;
-        // A peer could repeat its handshake to reset its block cap and log peer_up without end.
+        // A peer could repeat its handshake to reset its block cap and log peer_up over and over.
         core.on_node_event(NodeEvent::Version(addr(A), version(1)));
         core.on_node_event(NodeEvent::Ready(addr(A)));
         let peer = &core.connected[&addr(A)];
@@ -1726,12 +1729,13 @@ mod tests {
         reply(&mut core, A, &headers[1..2]);
         let placed = core.connected[&addr(A)].height;
         assert!(placed.is_some());
-        // A peer whose tip is exactly a block we listed sends nothing we can place. For that
-        // one block it would leave every count, and the behind alert would flap.
+        // A peer whose tip is exactly a block we listed sends an empty reply. Clearing its
+        // height there would take it out of every count for that one block, and the behind
+        // alert would flap.
         core.ask_headers(addr(A), Instant::now());
         tokio::time::sleep(Duration::from_millis(5)).await;
         reply(&mut core, A, &[]);
-        // The same height, seen again now: the reply confirms the peer is still there.
+        // The same height, seen again now. The peer answered, so it is still there.
         let kept = core.connected[&addr(A)].height.unwrap();
         assert_eq!(kept.1, placed.unwrap().1);
         assert!(kept.0 > placed.unwrap().0);
@@ -1792,8 +1796,9 @@ mod tests {
         reply(&mut core, A, &headers[1..2]);
         core.on_tick();
         assert_eq!(gauge("chain_peer_height", Some(A)), Some(101.0));
-        // The export keeps a gauge's last value for five minutes. A peer that has gone
-        // must not stay counted, least of all as behind by an old ceiling.
+        // The export keeps a gauge's last value for five minutes, so a peer that has gone
+        // is set to NaN and leaves the counts at once. An old ceiling would count it as
+        // behind.
         core.on_node_event(NodeEvent::Disconnected(addr(A)));
         for name in [
             "chain_peer_height",
@@ -1814,7 +1819,8 @@ mod tests {
         core.ask_headers(addr(A), Instant::now());
         reply(&mut core, A, &headers[1..2]);
         core.ask_headers(addr(B), Instant::now());
-        // A answered and B didn't. Both drop: only B's request went unanswered.
+        // A answered and B's request is still pending. Both drop, and B's request alone
+        // counts as a no_reply.
         core.on_node_event(NodeEvent::Disconnected(addr(A)));
         core.on_node_event(NodeEvent::Disconnected(addr(B)));
         let silent = logged(&dir, "no_reply");
@@ -1885,7 +1891,7 @@ mod tests {
         let (mut core, _dir) = core("asked");
         up(&mut core, A);
         core.on_tick();
-        // No sample yet, so there is nothing to ask with.
+        // The locator is empty until the first sample comes.
         assert!(core.connected[&addr(A)].asked.is_none());
         let headers = sampled(&mut core);
         core.on_node_event(NodeEvent::Version(addr(B), version(1)));
@@ -1916,9 +1922,9 @@ mod tests {
         core.on_tick();
         core.on_tick();
         assert_eq!(logged(&dir, "no_reply").len(), 1);
-        // Silence keeps the last position, which ages out by itself after POSITION_FRESH.
+        // The last position stays through silence and ages out by itself after POSITION_FRESH.
         assert_eq!(core.connected[&addr(A)].height.map(|(_, h)| h), Some(101));
-        // A reply that comes after that answers nothing.
+        // A reply that comes after that is ignored.
         reply(&mut core, A, &headers[1..2]);
         assert_eq!(logged(&dir, "height").len(), 1);
     }
@@ -1943,7 +1949,7 @@ mod tests {
         let mut tips = Tips::default();
         let up = |_: u32| async { Ok(Hash::zeroed()) };
         let mut polled = |answers: &'static [u32], block_up: bool| {
-            // Each poll ends at once, so there is nothing to wait for.
+            // Each poll ends at once, so `now_or_never` returns it.
             let poll = async {
                 if block_up {
                     on_tips(&mut tips, answers, 3, &news, up).await;
@@ -1954,7 +1960,7 @@ mod tests {
                     .await;
                 }
             };
-            futures_util::FutureExt::now_or_never(poll).expect("no waits");
+            futures_util::FutureExt::now_or_never(poll).expect("the poll ends at once");
             let mut got = Vec::new();
             while let Ok(item) = received.try_recv() {
                 got.push(match item {
@@ -1965,7 +1971,7 @@ mod tests {
             got
         };
         assert_eq!(polled(&[], true), []);
-        // They disagree, so `gone` gets a tip and the locator gets nothing.
+        // They disagree, so the tip for `gone` is the only news.
         assert_eq!(polled(&[3_000_000, 3_600_000], true), [(3_000_000, None)]);
         let agree: &[u32] = &[3_600_000, 3_600_000, 3_000_000];
         assert_eq!(polled(agree, false), [(3_600_000, None)]);
@@ -2000,7 +2006,7 @@ mod tests {
         let stale = Instant::now() + CHAIN_FRESH;
         core.ask_headers(addr(A), stale);
         assert!(core.connected[&addr(A)].asked.is_none());
-        // A server stuck on one block isn't news either.
+        // The same block again, as from a stuck server, leaves `chain_moved` as it was.
         let before = core.chain_moved;
         news(&mut core, &[100], false);
         assert_eq!(core.chain_moved, before);
@@ -2092,7 +2098,7 @@ mod tests {
         up(&mut core, A);
         announce(&mut core, A, &(0..500).collect::<Vec<u16>>());
         assert_eq!(logged(&dir, "block").len(), BLOCKS_PER_INV);
-        // A peer before its verack has told us nothing yet.
+        // Blocks from a peer before its verack are ignored.
         core.on_node_event(NodeEvent::Version(addr(B), version(1)));
         announce(&mut core, B, &[9_999]);
         assert!(logged(&dir, "block").iter().all(|e| e["peer"] == A));

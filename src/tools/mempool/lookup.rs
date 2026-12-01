@@ -192,7 +192,7 @@ impl Lookup {
 
     async fn fetch(&self, txid: transaction::Hash) -> Result<Vec<i64>, String> {
         self.first_answer(|channel| async move {
-            // Counted out here, so a lookup the bound cuts off counts as an error.
+            // Counted out here, so a lookup that runs past CALL_TIMEOUT counts as an error.
             let result = within(CALL_TIMEOUT, get_transaction(channel, txid)).await;
             metrics::increment_counter!(
                 "mempool_fee_lookups_total",
@@ -450,8 +450,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_that_never_finishes_is_cut_off() {
-        // A server can send its response head and stall the body, which the endpoint's
-        // own timeout doesn't cover.
+        // The endpoint's own timeout ends at the response head, so a server can send the
+        // head and then stall the body.
         let stalled = within(
             Duration::from_millis(20),
             std::future::pending::<Result<u32, String>>(),
