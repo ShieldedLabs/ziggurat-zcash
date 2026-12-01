@@ -226,7 +226,7 @@ pub fn write_gossip(gossip: &Gossip, dir: &Path, run_start: DateTime<Utc>) -> io
 /// Writes `<name>-<run start>.ndjson.gz` into `dir` and returns its path.
 ///
 /// Each call replaces the file of the same run. The write goes to a temporary file
-/// first, so a reader never sees a partial file.
+/// first, so a reader sees a whole file or the old one.
 fn write_lines<T: Serialize>(
     dir: &Path,
     name: &str,
@@ -740,7 +740,7 @@ mod tests {
         census.export(&dir, run_start, run_start, true).unwrap();
         assert_eq!(complete(), true); // the run reached its duration
 
-        // The census can't be written: the run record still goes out, and says partial.
+        // The census write fails: the run record still goes out, and says partial.
         fs::remove_file(dir.join("census-20261012T140000Z.ndjson.gz")).unwrap();
         fs::create_dir(dir.join("census-20261012T140000Z.ndjson.gz")).unwrap();
         assert!(census.export(&dir, run_start, run_start, true).is_err());

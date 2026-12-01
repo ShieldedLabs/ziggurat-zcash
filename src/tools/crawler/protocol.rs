@@ -264,7 +264,7 @@ mod tests {
             .write()
             .insert(source, Default::default());
 
-        // The reply fails, because nothing is connected.
+        // The reply fails, because the connection is absent.
         let version = Version::new(source, other);
         let _ = crawler
             .process_message(source, Message::Version(version))

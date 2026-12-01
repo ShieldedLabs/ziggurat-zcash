@@ -21,7 +21,7 @@ pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const RETRY_BACKOFF_BASE: Duration = Duration::from_secs(60);
 const RETRY_BACKOFF_MAX_DOUBLINGS: u8 = 5;
 
-/// The addresses kept from one node, so a peer that invents them can't fill memory.
+/// The addresses kept from one node, which bounds what a peer that invents them can take.
 const MAX_GOSSIP_PER_SOURCE: usize = 5_000;
 /// Gossip entries kept in all, about 160 MB. The per-source cap alone lets one host
 /// with many ports fill memory, since every ip:port is its own source.
@@ -91,7 +91,7 @@ pub enum Retry {
 
 impl KnownNode {
     /// A dial is about to start. It clears the reason of an older failure, so the exported
-    /// reason is this attempt's. Cleared here and not at the connect: a peer that accepts
+    /// reason is this attempt's. Cleared here, ahead of the connect: a peer that accepts
     /// and closes at once can have its close recorded before the connect call returns.
     pub fn dial_started(&mut self) {
         self.last_failure = None;
@@ -149,7 +149,7 @@ pub struct KnownNetwork {
     pub nodes: RwLock<HashMap<SocketAddr, KnownNode>>,
     pub connections: RwLock<HashSet<KnownConnection>>,
     pub gossip: RwLock<Gossip>,
-    /// Entries in `gossip`, counted as they are added, so the total cap needs no walk.
+    /// Entries in `gossip`, counted as they are added, so the total cap is one comparison.
     gossip_held: std::sync::atomic::AtomicUsize,
     /// Set once an address was turned away at the total cap, so the run record can say the
     /// gossip file is cut. The cap is first come, first kept.
