@@ -66,6 +66,10 @@ const GAUGE_IDLE: Duration = Duration::from_secs(300);
 const USER_AGENT_KEPT: usize = 128;
 /// Confirmed blocks remembered, so each counts once, even after its first announcer drops.
 const CONFIRMED_KEPT: usize = 200;
+/// A second host confirms a block only this long after the first named it. A peer's own list
+/// holds hours of blocks, longer than the confirmed memory, so an old block named again by one
+/// peer would otherwise count as new and hide a stall.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(600);
 /// Ask for headers with blocks this fresh. Past 160 blocks, an hour, every reply is full.
 const CHAIN_FRESH: Duration = Duration::from_secs(1800);
 /// The slowest real headers reply took 7.2 s.
@@ -765,7 +769,12 @@ impl Core {
             // one host alone, on however many ports, stays out of the count that shows the
             // chain alive.
             let hosts: HashSet<IpAddr> = earlier.iter().map(|(ip, _)| *ip).collect();
-            if hosts.len() == 1 && !hosts.contains(&addr.ip()) && !self.confirmed.contains(&hash) {
+            let fresh = first.is_some_and(|at| now.duration_since(at) < CONFIRM_WINDOW);
+            if fresh
+                && hosts.len() == 1
+                && !hosts.contains(&addr.ip())
+                && !self.confirmed.contains(&hash)
+            {
                 if self.confirmed.len() == CONFIRMED_KEPT {
                     self.confirmed.pop_front();
                 }
@@ -1717,6 +1726,27 @@ mod tests {
         assert_eq!(counter("chain_blocks_confirmed_total"), before);
         announce(&mut core, B, &[0x07]);
         assert_eq!(counter("chain_blocks_confirmed_total"), before + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_old_block_named_again_by_one_peer_confirms_nothing() {
+        // A peer's own list holds 200 blocks, hours of them for a Zebra peer, and the confirmed
+        // memory holds the last 200 confirmed. A block can leave the second and still sit in the
+        // first, so one peer replaying it would move the counter and hide a stall.
+        metric("", None);
+        let (mut core, dir) = core("confirmed-fresh");
+        for peer in [A, B] {
+            up(&mut core, peer);
+        }
+        announce(&mut core, A, &[0x21, 0x22]);
+        let old = Instant::now() - CONFIRM_WINDOW;
+        core.connected.get_mut(&addr(A)).unwrap().blocks[0].1 = old;
+        let before = counter("chain_blocks_confirmed_total");
+        announce(&mut core, B, &[0x21]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), before); // first heard too long ago
+        announce(&mut core, B, &[0x22]);
+        assert_eq!(counter("chain_blocks_confirmed_total"), before + 1); // a fresh one still counts
         let _ = std::fs::remove_dir_all(dir);
     }
 
