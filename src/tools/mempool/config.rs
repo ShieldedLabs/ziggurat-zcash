@@ -11,6 +11,7 @@ pub struct Config {
     pub lookup: LookupConfig,
     pub wire: WireConfig,
     pub rules: RulesConfig,
+    pub zero_indexer: ZeroIndexerConfig,
 }
 
 impl Config {
@@ -27,6 +28,10 @@ pub struct ListenerConfig {
     pub census_dir: PathBuf,
     /// Peers to use instead of the census, as `ip:port`.
     pub peers: Vec<SocketAddr>,
+    /// Peers dialed on top of the others and never replaced, as `ip:port`.
+    pub fixed_peers: Vec<SocketAddr>,
+    /// How often to ask each fixed peer for its mempool.
+    pub fixed_poll_secs: u64,
     /// How many peers to keep connected.
     pub target_peers: usize,
     pub data_dir: PathBuf,
@@ -49,6 +54,8 @@ impl Default for ListenerConfig {
         Self {
             census_dir: "data/census".into(),
             peers: Vec::new(),
+            fixed_peers: Vec::new(),
+            fixed_poll_secs: 2,
             target_peers: 50,
             data_dir: "data/mempool".into(),
             user_agent: "/zero-mempool:0.1.0/".into(),
@@ -103,6 +110,31 @@ impl Default for WireConfig {
         Self {
             dir: None,
             zstd_level: 9,
+        }
+    }
+}
+
+/// The weekly count of zero-indexer migrations (`--zero-indexer-count`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ZeroIndexerConfig {
+    /// The Zebra beside the hub's indexer. Also list it in `[listener] fixed_peers`.
+    pub hub_peer: Option<SocketAddr>,
+    /// A tx counts if the hub peer announced it at most this long after a flush block.
+    pub window_secs: i64,
+    /// Or at most this long before it, for announcement order.
+    pub early_secs: i64,
+    /// The hub flushes when the chain reaches a multiple of this height.
+    pub flush_interval: u32,
+}
+
+impl Default for ZeroIndexerConfig {
+    fn default() -> Self {
+        Self {
+            hub_peer: None,
+            window_secs: 45,
+            early_secs: 5,
+            flush_interval: 60,
         }
     }
 }

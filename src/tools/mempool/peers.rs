@@ -93,6 +93,8 @@ struct PeerState {
 /// The target peer slots plus spares to replace failing peers.
 pub struct PeerSet {
     targets: Vec<SocketAddr>,
+    /// Dialed on top of the targets, and never replaced.
+    fixed: Vec<SocketAddr>,
     spares: Vec<SocketAddr>,
     state: HashMap<SocketAddr, PeerState>,
     reconnect: Duration,
@@ -109,6 +111,7 @@ impl PeerSet {
         let spares = candidates.split_off(target.min(candidates.len()));
         Self {
             targets: candidates,
+            fixed: Vec::new(),
             spares: spares.into_iter().rev().collect(),
             state: HashMap::new(),
             reconnect,
@@ -116,15 +119,35 @@ impl PeerSet {
         }
     }
 
+    /// Adds peers that stay whatever their failures. They leave the targets and spares, so
+    /// each is dialed once, and spares fill the targets they left.
+    pub fn with_fixed(mut self, fixed: &[SocketAddr]) -> Self {
+        let want = self.targets.len();
+        self.targets.retain(|a| !fixed.contains(a));
+        self.spares.retain(|a| !fixed.contains(a));
+        while self.targets.len() < want {
+            let Some(spare) = self.spares.pop() else {
+                break;
+            };
+            self.targets.push(spare);
+        }
+        self.fixed = fixed.to_vec();
+        self
+    }
+
     pub fn targets(&self) -> &[SocketAddr] {
         &self.targets
+    }
+
+    pub fn is_fixed(&self, addr: SocketAddr) -> bool {
+        self.fixed.contains(&addr)
     }
 
     /// Returns the peers to dial now. `is_up` says if a peer is connected or connecting.
     pub fn due(&mut self, now: Instant, is_up: impl Fn(SocketAddr) -> bool) -> Vec<SocketAddr> {
         self.replace_failing();
         let mut due = Vec::new();
-        for addr in &self.targets {
+        for addr in self.targets.iter().chain(&self.fixed) {
             let state = self.state.entry(*addr).or_default();
             // pea2pea lists a connection as gone before the core hears of it.
             if is_up(*addr) || state.open {
@@ -305,5 +328,30 @@ mod tests {
         assert!(set.due(at(1079), |_| false).is_empty());
         assert!(set.due(at(1080), |a| a == addr(1)).is_empty());
         assert_eq!(set.due(at(1080), |_| false), vec![addr(1)]);
+    }
+
+    #[test]
+    fn a_fixed_peer_is_dialed_once_and_never_replaced() {
+        let mut set = PeerSet::new(
+            vec![addr(1), addr(9), addr(2)],
+            2,
+            Duration::from_secs(300),
+            1,
+        )
+        .with_fixed(&[addr(9)]);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert_eq!(set.due(at(0), |_| false), vec![addr(1), addr(2), addr(9)]);
+        assert_eq!(set.targets(), &[addr(1), addr(2)]);
+        for secs in [10, 400, 800] {
+            set.failed(addr(9));
+            set.ended(addr(9), at(secs));
+            set.due(at(secs + 300), |_| false);
+        }
+        // Many failures, and it is still dialed after each wait.
+        set.ended(addr(9), at(1200));
+        assert_eq!(set.due(at(1500), |_| false), vec![addr(9)]);
+        assert_eq!(set.targets(), &[addr(1), addr(2)]);
+        assert!(set.is_fixed(addr(9)) && !set.is_fixed(addr(1)));
     }
 }
