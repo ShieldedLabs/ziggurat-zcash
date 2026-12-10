@@ -86,7 +86,7 @@ struct BlockRange {
     end: Option<BlockId>,
 }
 
-/// A `CompactBlock` with the fields the weekly count reads.
+/// A `CompactBlock` with the fields the two-week count reads.
 #[derive(Clone, PartialEq, prost::Message)]
 struct RangeBlock {
     #[prost(uint64, tag = "2")]

@@ -1,4 +1,4 @@
-//! The weekly count of zero-indexer migrations, for the totals on shieldedlabs.net.
+//! The two-week count of zero-indexer migrations, a check on the totals on shieldedlabs.net.
 //!
 //! The zero-indexer hub sends every batch member to Shielded Labs' hub indexer, and only the
 //! hub reaches that indexer. So a tx whose first announcement came from the Zebra beside the
@@ -44,7 +44,7 @@ pub struct State {
     pub sapling: u64,
     pub orchard: u64,
     /// Members with neither shape, or whose `tx` event is missing. Not published; the
-    /// weekly check against the indexer's SendTransaction counter uses it.
+    /// two-week check against the indexer's SendTransaction counter uses it.
     pub other: u64,
 }
 
@@ -79,12 +79,12 @@ impl State {
         let as_of = self.as_of.map(|d| d.to_string()).unwrap_or_default();
         format!(
             "\
-# Migrations protected by zero-indexer, shown on /zero/zero-indexer/.
+# Migrations protected by zero-indexer, shown on /zero/zero-indexer/ once the total reaches 100.
 # One total since `since`, counted from Shielded Labs' hub-indexer: transactions the zero-indexer hub
 # published that were mined and that moved value out of the Sapling or Orchard pool.
-# Update once a week, for the week that ends Sunday 23:59 UTC. Change only `migrations`, `height`
-# and `asOf`. Never add per-day, per-pool or per-batch figures: at today's batch sizes they would
-# show how many transactions shared a batch.
+# Update every two weeks, for the two weeks that end Sunday 23:59 UTC. Change only `migrations`,
+# `height` and `asOf`. Never add per-day, per-pool or per-batch figures: at today's batch sizes they
+# would show how many transactions shared a batch.
 since: \"{since}\"  # first day counted, YYYY-MM-DD
 asOf: \"{as_of}\"  # last day counted (a Sunday), YYYY-MM-DD
 height: {height}  # last block counted
@@ -114,6 +114,28 @@ pub fn is_sunday(day: NaiveDate) -> bool {
     day.weekday() == Weekday::Sun
 }
 
+/// Days between counts. send-tap writes the site file on the same schedule.
+pub const PERIOD_DAYS: i64 = 14;
+
+/// The first period end: the Sunday a week after the first Sunday on or after `since`, as in
+/// send-tap. A `since` on a Monday gives a first period of two full weeks.
+pub fn first_period_end(since: NaiveDate) -> NaiveDate {
+    let to_sunday = (7 - since.weekday().num_days_from_sunday()) % 7;
+    since + Days::days(i64::from(to_sunday) + 7)
+}
+
+/// The last period end on or before `day` that is not yet counted, if any. Period ends fall a
+/// multiple of two weeks after `as_of`, or after the first period end before the first count.
+/// A run after a missed period end counts through that period end, so the schedule holds.
+pub fn period_end_through(state: &State, day: NaiveDate) -> Option<NaiveDate> {
+    let (base, first) = match state.as_of {
+        Some(as_of) => (as_of, 1),
+        None => (first_period_end(state.since), 0),
+    };
+    let periods = (day - base).num_days().div_euclid(PERIOD_DAYS);
+    (periods >= first).then(|| base + Days::days(periods * PERIOD_DAYS))
+}
+
 /// A day is over, and can be counted through, once the UTC date is past it.
 pub fn is_over(day: NaiveDate, today: NaiveDate) -> bool {
     day < today
@@ -127,13 +149,21 @@ pub enum Pool {
     Other,
 }
 
-/// From a `tx` event: Sapling if it spends Sapling notes and value leaves Sapling, Orchard if
-/// value leaves Orchard.
+/// From a `tx` event: Sapling if it spends Sapling notes and more value leaves Sapling than
+/// the fee, Orchard if more value leaves Orchard than the fee. A payment within one pool moves
+/// only the fee out of it, so it is Other. A tx with transparent inputs is Other, as in
+/// send-tap, which has no prevouts for its fee.
 pub fn pool(tx: &Value) -> Pool {
     let n = |field: &str| tx[field].as_i64().unwrap_or(0);
-    if n("sapling_spends") > 0 && n("sapling_value_balance") > 0 {
+    if n("transparent_inputs") > 0 {
+        return Pool::Other;
+    }
+    let Some(fee) = tx["fee"].as_i64() else {
+        return Pool::Other;
+    };
+    if n("sapling_spends") > 0 && n("sapling_value_balance") > fee {
         Pool::Sapling
-    } else if n("orchard_value_balance") > 0 {
+    } else if n("orchard_value_balance") > fee {
         Pool::Orchard
     } else {
         Pool::Other
@@ -330,7 +360,7 @@ pub fn day_files(dir: &Path, first: NaiveDate, last: NaiveDate) -> (Vec<PathBuf>
     (files, missing)
 }
 
-/// Adds a week's tally to the state.
+/// Adds a period's tally to the state.
 pub fn advance(state: &State, tally: &Tally, through_height: u32, as_of: NaiveDate) -> State {
     State {
         since: state.since,
@@ -393,7 +423,7 @@ mod tests {
     fn tx(t: i64, txid: &str, sapling_spends: i64, sapling: i64, orchard: i64) -> Value {
         json!({"t": t, "event": "tx", "txid": txid, "wtxid": format!("{txid}aa"),
             "sapling_spends": sapling_spends, "sapling_value_balance": sapling,
-            "orchard_value_balance": orchard})
+            "orchard_value_balance": orchard, "transparent_inputs": 0, "fee": 1000})
     }
 
     fn announced(t: i64, height: u32, peer: &str) -> Value {
@@ -432,12 +462,24 @@ mod tests {
 
     #[test]
     fn pools_by_the_value_that_left() {
+        // The fee is 1000.
         assert_eq!(pool(&tx(0, "a", 1, 5000, 0)), Pool::Sapling);
         // Value into Sapling is no Sapling migration.
         assert_eq!(pool(&tx(0, "a", 1, -5000, 0)), Pool::Other);
         assert_eq!(pool(&tx(0, "a", 0, 5000, 0)), Pool::Other);
         assert_eq!(pool(&tx(0, "a", 0, 0, 7000)), Pool::Orchard);
-        assert_eq!(pool(&tx(0, "a", 2, 1, 7000)), Pool::Sapling);
+        assert_eq!(pool(&tx(0, "a", 2, 7000, 7000)), Pool::Sapling);
+        // A payment within one pool moves only the fee out of it.
+        assert_eq!(pool(&tx(0, "a", 1, 1000, 0)), Pool::Other);
+        assert_eq!(pool(&tx(0, "a", 0, 0, 1000)), Pool::Other);
+        assert_eq!(pool(&tx(0, "a", 1, 400, 600)), Pool::Other);
+        // Transparent inputs, or no fee: Other.
+        let mut t = tx(0, "a", 0, 0, 7000);
+        t["transparent_inputs"] = json!(1);
+        assert_eq!(pool(&t), Pool::Other);
+        let mut t = tx(0, "a", 0, 0, 7000);
+        t["fee"] = Value::Null;
+        assert_eq!(pool(&t), Pool::Other);
         assert_eq!(pool(&json!({})), Pool::Other);
     }
 
@@ -471,7 +513,7 @@ mod tests {
             announced(T, 3_660_000, OTHER),
             // Past the window.
             seen(T + 46, &late, HUB),
-            tx(T + 46, &late, 1, 100, 0),
+            tx(T + 46, &late, 1, 100_000, 0),
             // Another peer was first.
             seen(T + 10, &not_hub, OTHER),
             seen(T + 11, &not_hub, HUB),
@@ -547,6 +589,26 @@ mod tests {
         assert_eq!(State::load(&dir.join("none.json")).unwrap(), None);
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(end_of_day(sunday) % 86_400, 86_399);
+    }
+
+    #[test]
+    fn period_ends_every_second_sunday() {
+        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let next = |d| NaiveDate::from_ymd_opt(2027, 1, d).unwrap();
+        let mut state = State::new(day(12, 14), 3_678_000);
+        assert_eq!(first_period_end(day(12, 14)), day(12, 27));
+        assert_eq!(first_period_end(day(12, 20)), day(12, 27));
+        assert_eq!(period_end_through(&state, day(12, 20)), None);
+        assert_eq!(period_end_through(&state, day(12, 27)), Some(day(12, 27)));
+        // A missed run: the next Sunday counts through the period end before it.
+        assert_eq!(period_end_through(&state, next(3)), Some(day(12, 27)));
+        state.as_of = Some(day(12, 27));
+        assert_eq!(period_end_through(&state, next(3)), None);
+        assert_eq!(period_end_through(&state, next(10)), Some(next(10)));
+        assert_eq!(period_end_through(&state, next(17)), Some(next(10)));
+        assert_eq!(period_end_through(&state, next(24)), Some(next(24)));
+        // Two periods missed: one run counts both, through the later end.
+        assert_eq!(period_end_through(&state, next(31)), Some(next(24)));
     }
 
     #[test]
