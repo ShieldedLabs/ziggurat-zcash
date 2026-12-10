@@ -243,6 +243,7 @@ impl Disconnect for Crawler {
                 known_node.last_failure = Some("closed before Version".into());
             }
             known_node.state = ConnectionState::Disconnected;
+            known_node.last_disconnected = Some(Instant::now());
         }
     }
 }

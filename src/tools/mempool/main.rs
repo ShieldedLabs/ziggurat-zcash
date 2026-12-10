@@ -1723,6 +1723,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_inv_of_several_blocks_keeps_the_cap() {
+        let (mut core, _dir) = core("block-cap");
+        up(&mut core, A);
+        // Up to one block short of the cap, then invs of several blocks past it.
+        let mut next = 0u16;
+        while core.connected[&addr(A)].blocks.len() < BLOCKS_KEPT - 1 {
+            let room =
+                (BLOCKS_KEPT - 1 - core.connected[&addr(A)].blocks.len()).min(BLOCKS_PER_INV);
+            let blocks: Vec<u16> = (next..next + room as u16).collect();
+            next += room as u16;
+            announce(&mut core, A, &blocks);
+        }
+        for _ in 0..3 {
+            let blocks: Vec<u16> = (next..next + 5).collect();
+            next += 5;
+            announce(&mut core, A, &blocks);
+            assert_eq!(core.connected[&addr(A)].blocks.len(), BLOCKS_KEPT);
+        }
+    }
+
+    #[tokio::test]
     async fn peer_up_says_what_the_handshake_said() {
         let (mut core, dir) = core("handshake");
         up(&mut core, A);

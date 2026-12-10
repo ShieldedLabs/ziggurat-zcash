@@ -44,6 +44,8 @@ pub struct KnownNode {
     // The address is omitted, as it's a key in the owning HashMap.
     /// The last time the node was successfully connected to.
     pub last_connected: Option<Instant>,
+    /// The last time a connection to the node ended.
+    pub last_disconnected: Option<Instant>,
     /// The time it took to complete a connection.
     pub handshake_time: Option<Duration>,
     /// The node's protocol version.
@@ -116,7 +118,9 @@ impl KnownNode {
         };
 
         if self.protocol_version.is_some() {
-            (since(self.last_connected) >= RECONNECT_INTERVAL).then_some(Retry::Later)
+            // The window runs from the end of the last session, or its start while none ended.
+            let last = self.last_connected.max(self.last_disconnected);
+            (since(last) >= RECONNECT_INTERVAL).then_some(Retry::Later)
         } else if self.last_connected.is_some() && self.connection_failures == 0 {
             Some(Retry::SlotsFull)
         } else if self.connection_attempts == 0 {
@@ -287,6 +291,13 @@ mod tests {
             ..handshaken
         };
         assert_eq!(handshaken.retry(now), Some(Retry::Later));
+        // A long session waits out the window from its end, not its start.
+        let long_session = KnownNode {
+            last_connected: ago(RECONNECT_INTERVAL.as_secs() + 60),
+            last_disconnected: ago(10),
+            ..handshaken
+        };
+        assert_eq!(long_session.retry(now), None);
 
         // A node with full inbound slots is due on every crawl loop.
         let slots_full = KnownNode {
