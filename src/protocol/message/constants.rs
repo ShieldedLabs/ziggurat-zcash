@@ -12,7 +12,7 @@ pub const HEADER_LEN: usize = 24;
 pub const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 
 /// The current network protocol version number.
-pub const PROTOCOL_VERSION: u32 = 170_140;
+pub const PROTOCOL_VERSION: u32 = 170_160;
 /// The NU7 mainnet protocol version. NU7 nodes keep peers that advertise it after activation
 /// (2026-11-05).
 pub const NU7_PROTOCOL_VERSION: u32 = 170_190;
