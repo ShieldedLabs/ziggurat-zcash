@@ -20,6 +20,7 @@ flowchart LR
 | `Dockerfile` | fetches the release binary |
 | `mempool.toml` | listener config and per-tx rule thresholds |
 | `wire-upload.sh` | the hourly wire log upload |
+| `zero-indexer-count.sh` | the weekly zero-indexer count |
 
 The Grafana alert rules live in `ShieldedLabs/shielded-infra` (`workspaces/metrics/grafana/alerting/mempool.yaml`). Its `workspaces/metrics/README.md` lists the host steps.
 
@@ -77,7 +78,7 @@ One line per event in `mempool-YYYYMMDD.ndjson`, with `t` (unix seconds) and `ev
 | `height` | a ready peer answered our headers request. `height` is where its chain ends, `at_most` is true for a ceiling from a full reply, and `height` is null for an unplaced reply. `headers` is the reply's count and `ms` is the wait |
 | `no_reply` | a headers request went 10 s unanswered, or its peer dropped with it pending (`dropped` is true) |
 | `block` | a ready peer announced a block, logged once per peer while it's in that peer's last 200, up to 50 per inv and 200 a minute. `after_ms` is the time since the first connected peer announced it |
-| `seen` | a peer announced a tx by gossip, or a snapshot showed a tx new today |
+| `seen` | a peer announced a tx by gossip, or a snapshot showed a tx new today. A fixed peer's snapshot also logs each tx that peer lists for the first time |
 | `snapshot` | a peer answered `mempool` with `count` ids, `bytes` of them fetched |
 | `tx` | a fetched tx: counts, ZIP 317 actions, `fee` and `fee_source`. A tx with transparent inputs logs after its lookup |
 | `tx_undecoded` | zebra-chain could not parse a tx; the raw file keeps its bytes |
@@ -85,6 +86,30 @@ One line per event in `mempool-YYYYMMDD.ndjson`, with `t` (unix seconds) and `ev
 | `back` | a tx marked gone returned within an hour (rebroadcast, or a node re-added it); it isn't counted or fetched again |
 | `alert` | a per-tx rule fired |
 | `alive`, `stop` | hourly counts, and the counts at shutdown |
+
+## Fixed peers
+
+`[listener] fixed_peers` are dialed on top of the census peers, and a failure never replaces them. The listener asks each for its mempool every `fixed_poll_secs` (2 s) and logs no `snapshot` event for those replies. Zebra gossips a new tx to a third of its peers and waits 7 s between batches, so the 2 s poll makes a fixed peer the first to announce the txs it sends.
+
+The one fixed peer is the Zebra beside the zero-indexer hub's indexer (`workspaces/hub-indexer` in `ShieldedLabs/shielded-infra`). That host's firewall admits this VPS on 8233 and no one else.
+
+## Zero-indexer count
+
+An outside view of zero-indexer migrations: what gossip timing alone picks out. The published totals on shieldedlabs.net/zero/zero-indexer/ come from send-tap on the hub indexer (`ShieldedLabs/shielded-infra`, `workspaces/hub-indexer/send-tap`), which counts every batch member exactly. Set beside send-tap's totals for the same week, this count shows how many members timing finds and how many ordinary txs it takes for members: a measure of the hub's anonymity in practice, and a check on send-tap. The hub sends every batch member to Shielded Labs' hub indexer, and only the hub reaches that indexer. So a tx counts when:
+
+- the hub peer (`[zero_indexer] hub_peer`) announced it before any other peer,
+- from `early_secs` (5) before to `window_secs` (45) after the first announcement of a flush block, a block whose height is a multiple of 60. The hub polls its tip every 30 s, so its flush comes 0 to 30 s after the block. The rest covers the trip through the indexer, Zebra and the 2 s poll,
+- and a block from the last counted one through Sunday 23:59:59 UTC mined it.
+
+Sapling: the tx spends Sapling notes and value leaves Sapling (`sapling_value_balance > 0`). Orchard: value leaves Orchard (`orchard_value_balance > 0`). Members of neither shape, or with no `tx` event, count as `other` in the state file only.
+
+The count fetches every block of the span from the `[lookup] servers` (GetBlockRange), so the servers learn nothing of which txs it is after. The state file (`data/zero-indexer/state.json`) and the site file hold cumulative totals and no txid. The site file has one `migrations` total, Sapling plus Orchard, and no per-pool figure. Never keep a per-day or per-batch figure: at today's batch sizes it would say how many txs shared a batch.
+
+1. The first run, after the fixed peer has been up a full day, sets the first day counted and its first block: `./zero-indexer-count.sh --since 2026-12-14 --start-height <first block of that day, UTC>`.
+2. Then each Monday: `30 1 * * 1 /root/mempool/zero-indexer-count.sh >> /root/mempool/zero-indexer-count.log 2>&1`. The last counted block needs 10 confirmations, so the run waits until after midnight.
+3. Set the totals in `data/zero-indexer/state.json` beside send-tap's for the same Sunday. The site file this run writes is for comparison and is not published.
+
+Each run logs the flush blocks no peer announced (their members are missed) and the days with no event file. It also logs the expected false members: hub-first Sapling or Orchard txs outside the windows, scaled by the share of the week the windows cover. `--measure` adds how long after its flush block each hub-first mined tx came, in 5 s buckets; use it to check `window_secs`. The gap to send-tap's count is the timing method's error that week.
 
 ## Headers
 

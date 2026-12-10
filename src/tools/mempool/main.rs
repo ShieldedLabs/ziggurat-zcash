@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use clap::Parser;
 use metrics_exporter_prometheus::Matcher;
 use metrics_util::MetricKindMask;
@@ -46,6 +46,7 @@ use crate::{
 
 mod chain;
 mod config;
+mod count;
 mod events;
 mod fetch;
 mod lookup;
@@ -109,6 +110,32 @@ struct Args {
     /// With --replay: the day's raw file, so the lookup can fill in unknown fees
     #[clap(long, value_parser, requires = "replay")]
     raw: Option<PathBuf>,
+
+    /// Add the zero-indexer migrations mined through the end of --through to the totals in
+    /// this state file, write the site's data file, and exit
+    #[clap(long, value_parser, requires_all = ["through", "site_file"])]
+    zero_indexer_count: Option<PathBuf>,
+
+    /// With --zero-indexer-count: the last day to count, a Sunday (UTC)
+    #[clap(long, value_parser)]
+    through: Option<NaiveDate>,
+
+    /// With --zero-indexer-count: where to write the site's data/zero_indexer.yaml
+    #[clap(long, value_parser)]
+    site_file: Option<PathBuf>,
+
+    /// With --zero-indexer-count and no state file yet: the first day to count
+    #[clap(long, value_parser, requires_all = ["zero_indexer_count", "start_height"])]
+    since: Option<NaiveDate>,
+
+    /// With --since: the first block of that day
+    #[clap(long, value_parser)]
+    start_height: Option<u32>,
+
+    /// With --zero-indexer-count: also print how long after each flush block the hub peer
+    /// announced the txs it was first to announce, in 5 s buckets, to set window_secs
+    #[clap(long, requires = "zero_indexer_count")]
+    measure: bool,
 }
 
 #[tokio::main]
@@ -122,6 +149,15 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(state) = &args.zero_indexer_count {
+        return match count_week(&config, state, &args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!("zero-indexer count failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(path) = args.replay {
         return match replay(&config, &path, args.raw.as_deref()).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -187,6 +223,140 @@ async fn replay(config: &Config, path: &Path, raw: Option<&Path>) -> io::Result<
     for (t, alert) in replay_alerts(config, read_lines(path)?, &replay).await? {
         print!("{}", event_line(t, "alert", serde_json::to_value(&alert)?));
     }
+    Ok(())
+}
+
+/// The weekly zero-indexer count. See `count.rs`.
+async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(), String> {
+    let through = args.through.ok_or("--through is required")?;
+    let site_file = args.site_file.as_deref().ok_or("--site-file is required")?;
+    let zi = &config.zero_indexer;
+    let hub = zi
+        .hub_peer
+        .ok_or("set [zero_indexer] hub_peer in the config")?;
+    // Without the fixed peer's snapshots the hub's first announcements are missing, and the
+    // count comes out low.
+    if !config.listener.fixed_peers.contains(&hub) {
+        return Err(format!(
+            "hub_peer {hub} must also be in [listener] fixed_peers"
+        ));
+    }
+    if !count::is_sunday(through) {
+        return Err(format!("{through} is not a Sunday"));
+    }
+    // A Sunday not yet over would advance the state past weeks still to come.
+    if !count::is_over(through, Utc::now().date_naive()) {
+        return Err(format!("{through} is not over yet (UTC)"));
+    }
+    let state = match (
+        count::State::load(state_path).map_err(|e| e.to_string())?,
+        args.since,
+    ) {
+        (Some(_), Some(_)) => return Err("--since is for the first run only".into()),
+        (Some(state), None) => state,
+        (None, Some(since)) => count::State::new(
+            since,
+            args.start_height.ok_or("--start-height is required")?,
+        ),
+        (None, None) => {
+            return Err(format!(
+                "no {}: give --since and --start-height for the first run",
+                state_path.display()
+            ))
+        }
+    };
+    if state.as_of.is_some_and(|as_of| through <= as_of) {
+        return Err(format!("already counted through {:?}", state.as_of));
+    }
+    let lookup = Lookup::new(&config.lookup, &config.listener.data_dir.join(PREVOUTS))?
+        .ok_or("set [lookup] servers in the config")?;
+    let tip = chain::median(&lookup.tips().await).ok_or("no lookup server gave its tip")?;
+
+    // Every block of the span is fetched, whether or not it holds a member, so the servers
+    // learn nothing of which txs the count is after.
+    let cutoff = count::end_of_day(through);
+    let start = (state.height + 1).saturating_sub(count::LOOKBACK);
+    let mut blocks = Vec::new();
+    let mut from = start;
+    while from <= tip {
+        let to = (from + count::RANGE - 1).min(tip);
+        let mut range = lookup.blocks(from, to).await?;
+        if let (Some(last), Some(next)) = (blocks.last(), range.first()) {
+            let (last, next): (&lookup::ChainBlock, &lookup::ChainBlock) = (last, next);
+            if next.prev_hash != last.hash {
+                return Err(format!(
+                    "block {} does not link to the one before it",
+                    next.height
+                ));
+            }
+        }
+        blocks.append(&mut range);
+        // Header times may run a little out of order, so read an hour past the cutoff.
+        if blocks.last().is_some_and(|b| b.time > cutoff + 3600) {
+            break;
+        }
+        from = to + 1;
+    }
+    if !blocks.last().is_some_and(|b| b.time > cutoff + 3600) {
+        return Err(format!(
+            "the lookup servers' tip {tip} does not yet reach an hour past {through}"
+        ));
+    }
+    let through_height = blocks
+        .iter()
+        .filter(|b| b.height > state.height && b.time <= cutoff)
+        .map(|b| b.height)
+        .max()
+        .ok_or("no new block before the cutoff")?;
+    if through_height + count::CONFIRMATIONS > tip {
+        return Err(format!(
+            "block {through_height} has fewer than {} confirmations; run later",
+            count::CONFIRMATIONS
+        ));
+    }
+
+    let first_day = blocks
+        .first()
+        .and_then(|b| DateTime::from_timestamp(b.time, 0))
+        .map(|t| t.date_naive().pred_opt().unwrap_or(t.date_naive()))
+        .ok_or("no blocks")?;
+    let (files, missing) = count::day_files(
+        &config.listener.data_dir,
+        first_day,
+        through.succ_opt().unwrap_or(through),
+    );
+    let mut events = count::Events::new(hub.to_string());
+    for file in &files {
+        for line in read_lines(file).map_err(|e| format!("{}: {e}", file.display()))? {
+            let Ok(line) = line else { continue };
+            // A crash can cut a line.
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                events.read(&value);
+            }
+        }
+    }
+    let tally = count::tally(
+        &events,
+        &blocks,
+        state.height,
+        through_height,
+        zi,
+        args.measure,
+    );
+    drop(events);
+    count::report(&tally, &missing);
+
+    let next = count::advance(&state, &tally, through_height, through);
+    // The site file first: if its write fails, the state stays put and the same run can be
+    // repeated. If the state save fails after it, a repeat writes the same site file again.
+    count::write_whole(site_file, &next.site_yaml())
+        .map_err(|e| format!("{}: {e}", site_file.display()))?;
+    next.save(state_path)
+        .map_err(|e| format!("{}: {e}", state_path.display()))?;
+    info!(
+        "through block {through_height} ({through}): sapling {}, orchard {}, other {} since {}",
+        next.sapling, next.orchard, next.other, next.since
+    );
     Ok(())
 }
 
@@ -309,7 +479,9 @@ async fn run(config: Config) -> Result<(), String> {
         None => wire::WireLog::off(),
     };
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let max_connections = (listener_config.target_peers + 10).min(u16::MAX as usize) as u16;
+    let max_connections = (listener_config.target_peers + listener_config.fixed_peers.len() + 10)
+        .min(u16::MAX as usize) as u16;
+    let fixed_poll = Duration::from_secs(listener_config.fixed_poll_secs.max(1));
     let listener = Listener::new(
         listener_config.user_agent.clone(),
         max_connections,
@@ -341,12 +513,15 @@ async fn run(config: Config) -> Result<(), String> {
 
     let mut sigterm = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut tick = tokio::time::interval(TICK);
+    let mut fixed_tick = tokio::time::interval(fixed_poll);
+    fixed_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             Some(event) = events_rx.recv() => core.on_node_event(event),
             Some((wtxid, fee)) = fees_rx.recv() => core.on_fee(wtxid, fee),
             Some(news) = tips_rx.recv() => core.on_chain(news),
             _ = tick.tick() => core.on_tick(),
+            _ = fixed_tick.tick() => core.poll_fixed(),
             _ = tokio::signal::ctrl_c() => break,
             _ = sigterm.recv() => break,
         }
@@ -545,7 +720,8 @@ impl Core {
             config.target_peers,
             Duration::from_secs(config.reconnect_secs),
             config.max_failures,
-        );
+        )
+        .with_fixed(&config.fixed_peers);
         Self {
             config,
             listener,
@@ -817,6 +993,7 @@ impl Core {
         let count = hashes.len();
         let mut bytes = 0;
         let src = if snapshot { "mempool" } else { "inv" };
+        let fixed = self.peers.is_fixed(addr);
 
         let mut new = 0;
         let today = Utc::now();
@@ -856,8 +1033,9 @@ impl Core {
                     json!({ "txid": ids.txid, "wtxid": ids.wtxid, "peer": addr, "after_secs": after }),
                 ));
             }
-            // A snapshot repeats what the peer has, so only gossip and new txs log.
-            if new_for_peer && (!snapshot || first_today) {
+            // A snapshot repeats what the peer has, so only gossip and new txs log. A fixed
+            // peer's first listing of each tx logs too, to time it against the first peer.
+            if new_for_peer && (!snapshot || first_today || fixed) {
                 lines.push((
                     "seen",
                     json!({ "txid": ids.txid, "wtxid": ids.wtxid, "peer": addr, "src": src }),
@@ -877,6 +1055,9 @@ impl Core {
                 count: count as u64,
                 bytes,
             });
+        }
+        // A fixed peer's snapshot every few seconds would be most of the file.
+        if snapshot && !fixed {
             lines.insert(
                 0,
                 (
@@ -1171,6 +1352,22 @@ impl Core {
         }
     }
 
+    /// Asks each ready fixed peer for its mempool. A fixed peer is the first to list the txs
+    /// it sends, so its list comes often: Zebra gossips a new tx to a third of its peers and
+    /// waits 7 s between batches, and a poll every 2 s is ahead of the gossip.
+    fn poll_fixed(&mut self) {
+        let now = Instant::now();
+        let due: Vec<SocketAddr> = self
+            .connected
+            .iter()
+            .filter(|(addr, p)| p.ready_at.is_some() && self.peers.is_fixed(**addr))
+            .map(|(addr, _)| *addr)
+            .collect();
+        for addr in due {
+            self.poll(addr, now);
+        }
+    }
+
     fn on_tick(&mut self) {
         let now = Instant::now();
 
@@ -1183,7 +1380,7 @@ impl Core {
         let due: Vec<SocketAddr> = self
             .connected
             .iter()
-            .filter(|(_, p)| p.ready_at.is_some())
+            .filter(|(addr, p)| p.ready_at.is_some() && !self.peers.is_fixed(**addr))
             .filter(|(_, p)| {
                 p.last_poll
                     .is_none_or(|last| now.duration_since(last) >= poll_every)
@@ -1434,16 +1631,57 @@ mod tests {
 
     /// A core with an empty peer list, and the dir of the events it logs.
     fn core(name: &str) -> (Core, PathBuf) {
+        core_with(name, Config::default())
+    }
+
+    fn core_with(name: &str, config: Config) -> (Core, PathBuf) {
         let dir = std::env::temp_dir().join(format!("mempool-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (events, _) = mpsc::unbounded_channel();
-        let config = Config::default();
         let listener = Listener::new("/test/".into(), 1, events, wire::WireLog::off());
         let log = EventLog::open(&dir).unwrap();
         let seen = SeenToday::load(&dir, Utc::now()).unwrap();
         let rules = Rules::new(config.rules, Utc::now());
         let core = Core::new(config.listener, listener, Vec::new(), log, seen, rules);
         (core, dir)
+    }
+
+    fn tx_inv(core: &mut Core, peer: &str, id: u8) {
+        let inv = Inv::new(vec![InvHash::Tx(Hash::new([id; 32]))]);
+        core.on_node_event(NodeEvent::Message(addr(peer), Message::Inv(inv)));
+    }
+
+    #[tokio::test]
+    async fn a_fixed_peer_logs_its_first_listing_of_each_tx() {
+        let mut config = Config::default();
+        config.listener.fixed_peers = vec![addr(A)];
+        let (mut core, dir) = core_with("fixed", config);
+        up(&mut core, A);
+        up(&mut core, B);
+        // B gossips two txs first. Then both peers answer a mempool poll with them.
+        tx_inv(&mut core, B, 1);
+        tx_inv(&mut core, B, 2);
+        for peer in [A, B] {
+            core.poll(addr(peer), Instant::now());
+            let inv = Inv::new(vec![
+                InvHash::Tx(Hash::new([1; 32])),
+                InvHash::Tx(Hash::new([2; 32])),
+            ]);
+            core.on_node_event(NodeEvent::Message(addr(peer), Message::Inv(inv)));
+        }
+        // The fixed peer polls on its own clock, and its tick polls no other peer.
+        core.poll_fixed();
+        assert!(core.connected[&addr(A)].awaiting_snapshot.is_some());
+        assert!(core.connected[&addr(B)].awaiting_snapshot.is_none());
+
+        let seen = logged(&dir, "seen");
+        let peers: Vec<&str> = seen.iter().map(|e| e["peer"].as_str().unwrap()).collect();
+        assert_eq!(peers, [B, B, A, A]);
+        assert!(seen[2..].iter().all(|e| e["src"] == "mempool"));
+        // Only the other peer's snapshots log.
+        let snapshots = logged(&dir, "snapshot");
+        assert!(!snapshots.is_empty());
+        assert!(snapshots.iter().all(|e| e["peer"] == B));
     }
 
     fn logged(dir: &Path, event: &str) -> Vec<Value> {

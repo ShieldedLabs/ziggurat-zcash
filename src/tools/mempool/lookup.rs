@@ -39,7 +39,10 @@ use crate::config::LookupConfig;
 const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
 const GET_LATEST_BLOCK: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock";
 const GET_BLOCK: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock";
+const GET_BLOCK_RANGE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange";
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 3,000 compact blocks took 2.8 s from a public lightwalletd on 2026-12-09.
+const RANGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 // The lightwalletd messages this module uses, from `service.proto`.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -73,6 +76,48 @@ struct CompactBlock {
     /// In the byte order peers use.
     #[prost(bytes = "vec", tag = "3")]
     hash: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct BlockRange {
+    #[prost(message, optional, tag = "1")]
+    start: Option<BlockId>,
+    #[prost(message, optional, tag = "2")]
+    end: Option<BlockId>,
+}
+
+/// A `CompactBlock` with the fields the weekly count reads.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RangeBlock {
+    #[prost(uint64, tag = "2")]
+    height: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    hash: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    prev_hash: Vec<u8>,
+    #[prost(uint32, tag = "5")]
+    time: u32,
+    #[prost(message, repeated, tag = "7")]
+    vtx: Vec<RangeTx>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct RangeTx {
+    /// In the byte order peers use.
+    #[prost(bytes = "vec", tag = "2")]
+    txid: Vec<u8>,
+}
+
+/// A mined block, its time from its header, and its txids. GetBlockRange lists the txs with
+/// a Sapling or Orchard part, so a transparent-only tx is left out. Hashes and txids are in
+/// the byte order explorers show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainBlock {
+    pub height: u32,
+    pub hash: String,
+    pub prev_hash: String,
+    pub time: i64,
+    pub txids: Vec<String>,
 }
 
 /// Where a `tx` event's fee comes from.
@@ -190,6 +235,12 @@ impl Lookup {
             .await
     }
 
+    /// The blocks from `start` to `end`, both included, linked by their hashes.
+    pub async fn blocks(&self, start: u32, end: u32) -> Result<Vec<ChainBlock>, String> {
+        self.first_answer(|channel| within(RANGE_TIMEOUT, get_block_range(channel, start, end)))
+            .await
+    }
+
     async fn fetch(&self, txid: transaction::Hash) -> Result<Vec<i64>, String> {
         self.first_answer(|channel| async move {
             // Counted out here, so a lookup that runs past CALL_TIMEOUT counts as an error.
@@ -291,6 +342,85 @@ fn block_hash(block: CompactBlock, height: u32) -> Result<Hash, String> {
     }
     let hash = <[u8; 32]>::try_from(block.hash).map_err(|h| format!("a {} byte hash", h.len()))?;
     Ok(Hash::new(hash))
+}
+
+async fn get_block_range(
+    channel: Channel,
+    start: u32,
+    end: u32,
+) -> Result<Vec<ChainBlock>, String> {
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.map_err(|e| e.to_string())?;
+    let request = BlockRange {
+        start: Some(BlockId {
+            height: start.into(),
+        }),
+        end: Some(BlockId { height: end.into() }),
+    };
+    let response = grpc
+        .server_streaming::<_, RangeBlock, _>(
+            tonic::Request::new(request),
+            PathAndQuery::from_static(GET_BLOCK_RANGE),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .map_err(|e| e.message().to_owned())?;
+    let mut stream = response.into_inner();
+    let mut blocks = Vec::new();
+    while let Some(block) = stream.message().await.map_err(|e| e.message().to_owned())? {
+        blocks.push(chain_block(block)?);
+    }
+    check_range(&blocks, start, end)?;
+    Ok(blocks)
+}
+
+fn reversed_hex(bytes: &[u8]) -> String {
+    let mut bytes = bytes.to_vec();
+    bytes.reverse();
+    hex::encode(bytes)
+}
+
+fn chain_block(block: RangeBlock) -> Result<ChainBlock, String> {
+    let height = u32::try_from(block.height).map_err(|e| e.to_string())?;
+    if block.hash.len() != 32 || block.prev_hash.len() != 32 {
+        return Err(format!("block {height}: a hash is not 32 bytes"));
+    }
+    let txids = block
+        .vtx
+        .iter()
+        .map(|tx| match tx.txid.len() {
+            32 => Ok(reversed_hex(&tx.txid)),
+            n => Err(format!("block {height}: a {n} byte txid")),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ChainBlock {
+        height,
+        hash: reversed_hex(&block.hash),
+        prev_hash: reversed_hex(&block.prev_hash),
+        time: block.time.into(),
+        txids,
+    })
+}
+
+/// The servers are public, so check that the range is whole and each block links to the one
+/// before it.
+fn check_range(blocks: &[ChainBlock], start: u32, end: u32) -> Result<(), String> {
+    let heights: Vec<u32> = blocks.iter().map(|b| b.height).collect();
+    if heights != (start..=end).collect::<Vec<_>>() {
+        return Err(format!(
+            "asked for blocks {start} to {end}, got {} blocks",
+            blocks.len()
+        ));
+    }
+    for pair in blocks.windows(2) {
+        if pair[1].prev_hash != pair[0].hash {
+            return Err(format!(
+                "block {} does not link to the one before it",
+                pair[1].height
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn get_transaction(channel: Channel, txid: transaction::Hash) -> Result<Vec<i64>, String> {
@@ -446,6 +576,47 @@ mod tests {
         assert!(block_hash(block.clone(), 3_600_001).is_err());
         let hash = vec![1; 31];
         assert!(block_hash(CompactBlock { hash, ..block }, 3_600_000).is_err());
+    }
+
+    #[test]
+    fn range_block_reads_vtx_from_tag_7() {
+        // The same reply: `vtx` is field 7 of CompactBlock (6 is `header`), and a txid is
+        // field 2 of CompactTx.
+        let bytes = hex::decode(include_str!("testdata/block-3600000.hex").trim()).unwrap();
+        let block = <RangeBlock as prost::Message>::decode(&bytes[..]).unwrap();
+        assert_eq!(block.height, 3_600_000);
+        assert_eq!(block.vtx.len(), 1);
+        assert!(block.vtx.iter().all(|tx| tx.txid.len() == 32));
+    }
+
+    #[test]
+    fn a_range_must_be_whole_and_linked() {
+        let block = |height: u32, txid: u8| RangeBlock {
+            height: height.into(),
+            hash: vec![height as u8; 32],
+            prev_hash: vec![height as u8 - 1; 32],
+            time: 1_796_852_182 + height,
+            vtx: vec![RangeTx {
+                txid: (0..32).map(|i| if i == 31 { txid } else { 0 }).collect(),
+            }],
+        };
+        let blocks: Vec<ChainBlock> = [block(10, 0x2f), block(11, 0x30)]
+            .into_iter()
+            .map(|b| chain_block(b).unwrap())
+            .collect();
+        // Display order: the last byte on the wire comes first.
+        assert!(blocks[0].txids[0].starts_with("2f00"));
+        assert_eq!(check_range(&blocks, 10, 11), Ok(()));
+        assert!(check_range(&blocks, 10, 12).is_err());
+        assert!(check_range(&blocks[1..], 10, 11).is_err());
+        let mut forked = blocks.clone();
+        forked[1].prev_hash = "00".repeat(32);
+        assert!(check_range(&forked, 10, 11).is_err());
+        let short = RangeBlock {
+            hash: vec![1; 31],
+            ..block(12, 0)
+        };
+        assert!(chain_block(short).is_err());
     }
 
     #[tokio::test]
