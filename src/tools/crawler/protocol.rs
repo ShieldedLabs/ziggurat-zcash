@@ -1,16 +1,18 @@
 use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
+use chrono::Utc;
 use futures_util::SinkExt;
 use pea2pea::{
-    protocols::{Handshake, Reading, Writing},
+    protocols::{Disconnect, Handshake, Reading, Writing},
     Config, Connection, ConnectionSide, Node as Pea2PeaNode, Pea2Pea,
 };
+use time::OffsetDateTime;
 use tokio_util::codec::Framed;
 use tracing::*;
 use ziggurat_zcash::{
     protocol::{
-        message::Message,
-        payload::{block::Headers, Addr, Version},
+        message::{constants::NU7_PROTOCOL_VERSION, Message},
+        payload::{block::Headers, Addr, VarStr, Version},
     },
     tools::synthetic_node::MessageCodec,
 };
@@ -21,7 +23,6 @@ use crate::network::ConnectionState;
 pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
 pub const MAIN_LOOP_INTERVAL_SECS: u64 = 20;
-pub const RECONNECT_INTERVAL_SECS: u64 = 5 * 60;
 pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
 
 /// Represents the crawler together with network metrics it has collected.
@@ -30,6 +31,8 @@ pub struct Crawler {
     node: Pea2PeaNode,
     pub known_network: Arc<KnownNetwork>,
     pub start_time: Instant,
+    /// The user agent the crawler sends in its Version message.
+    user_agent: String,
 }
 
 impl Pea2Pea for Crawler {
@@ -40,7 +43,7 @@ impl Pea2Pea for Crawler {
 
 impl Crawler {
     /// Creates a new instance of the `Crawler` without starting it.
-    pub async fn new() -> Self {
+    pub async fn new(user_agent: String) -> Self {
         let config = Config {
             name: Some("crawler".into()),
             listener_ip: None,
@@ -52,6 +55,7 @@ impl Crawler {
             node: Pea2PeaNode::new(config),
             known_network: Default::default(),
             start_time: Instant::now(),
+            user_agent,
         }
     }
 
@@ -60,20 +64,32 @@ impl Crawler {
         trace!(parent: self.node().span(), "attempting to connect to {}", addr);
 
         let timestamp = Instant::now();
+        if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
+            known_node.dial_started();
+        }
 
         let result = self.node.connect(addr).await;
 
         if let Some(ref mut known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            match result {
+            known_node.connection_attempts += 1;
+            known_node.last_attempt = Some(timestamp);
+            match &result {
                 Ok(_) => {
-                    known_node.connection_failures = 0;
-                    known_node.last_connected = Some(timestamp);
+                    known_node.tcp_connected(timestamp);
                     known_node.handshake_time = Some(timestamp.elapsed());
-                    known_node.state = ConnectionState::Connected;
+                    // The peer may have closed the connection already.
+                    if self.node().is_connected(addr) {
+                        known_node.state = ConnectionState::Connected;
+                    }
                 }
-                Err(_) => {
+                Err(e) => {
                     trace!(parent: self.node().span(), "failed to connect to {}", addr);
-                    known_node.connection_failures += 1;
+                    known_node.connection_failures =
+                        known_node.connection_failures.saturating_add(1);
+                    known_node.last_failure = Some(match e.kind() {
+                        io::ErrorKind::PermissionDenied => "crawler at its connection limit".into(),
+                        _ => e.to_string(),
+                    });
                 }
             }
         }
@@ -105,16 +121,18 @@ impl Crawler {
 
 #[async_trait::async_trait]
 impl Handshake for Crawler {
-    // Set handshake timeout to 300ms
-    const TIMEOUT_MS: u64 = 300;
+    // Set handshake timeout (must be generous for international nodes and Zebra's delayed Version)
+    const TIMEOUT_MS: u64 = 10_000;
 
     async fn perform_handshake(&self, mut conn: Connection) -> io::Result<Connection> {
         let conn_addr = conn.addr();
         let own_listening_addr: SocketAddr = ([127, 0, 0, 1], 0).into();
         let mut framed_stream = Framed::new(self.borrow_stream(&mut conn), MessageCodec::default());
 
-        let own_version = Message::Version(Version::new(conn_addr, own_listening_addr));
-        framed_stream.send(own_version).await?;
+        let mut own_version =
+            Version::new(conn_addr, own_listening_addr).with_version(NU7_PROTOCOL_VERSION);
+        own_version.user_agent = VarStr(self.user_agent.clone());
+        framed_stream.send(Message::Version(own_version)).await?;
 
         // Here should be waiting for remote version message but as some nodes don't send it
         // quickly enough we will wait for it in the process_message function.
@@ -145,6 +163,7 @@ impl Reading for Crawler {
                 }
 
                 self.known_network.add_addrs(source, &listening_addrs);
+                self.known_network.add_gossip(source, &addr.addrs);
 
                 // Disconnect after getting more than 1 addresses or if the received address is
                 // not the same as the source address.
@@ -174,10 +193,16 @@ impl Reading for Crawler {
             Message::Version(ver) => {
                 // Update source node with information from version.
                 if let Some(known_node) = self.known_network.nodes.write().get_mut(&source) {
+                    known_node.saw_version(ver.timestamp, OffsetDateTime::now_utc());
                     known_node.protocol_version = Some(ver.version);
                     known_node.user_agent = Some(ver.user_agent);
                     known_node.services = Some(ver.services);
                     known_node.start_height = Some(ver.start_height);
+                    known_node.relay = Some(ver.relay);
+                    known_node.last_failure = None;
+                    let now = Utc::now();
+                    known_node.first_seen.get_or_insert(now);
+                    known_node.last_seen = Some(now);
                 }
 
                 let _ = self.unicast(source, Message::Verack)?.await;
@@ -206,5 +231,51 @@ impl Writing for Crawler {
 
     fn codec(&self, _addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
         Default::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl Disconnect for Crawler {
+    /// Records peers that close the connection before they send their Version message.
+    async fn handle_disconnect(&self, addr: SocketAddr) {
+        if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
+            if known_node.protocol_version.is_none() {
+                known_node.last_failure = Some("closed before Version".into());
+            }
+            known_node.state = ConnectionState::Disconnected;
+            known_node.last_disconnected = Some(Instant::now());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ziggurat_zcash::protocol::payload::addr::NetworkAddr;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn version_and_addr_messages_reach_the_export() {
+        let source: SocketAddr = ([192, 0, 2, 1], 8233).into();
+        let other: SocketAddr = ([192, 0, 2, 2], 8233).into();
+        let crawler = Crawler::new("/test/".into()).await;
+        crawler
+            .known_network
+            .nodes
+            .write()
+            .insert(source, Default::default());
+
+        // The reply fails, because the connection is absent.
+        let version = Version::new(source, other);
+        let _ = crawler
+            .process_message(source, Message::Version(version))
+            .await;
+        let addr = Addr::new(vec![NetworkAddr::new(other)]);
+        let _ = crawler.process_message(source, Message::Addr(addr)).await;
+
+        let node = crawler.known_network.nodes()[&source].clone();
+        assert_eq!(node.versions, 1);
+        assert!(node.clock_offset_s.unwrap().abs() <= 1);
+        assert!(crawler.known_network.gossip.read()[&source].contains_key(&other));
     }
 }
