@@ -124,11 +124,16 @@ pub fn first_period_end(since: NaiveDate) -> NaiveDate {
     since + Days::days(i64::from(to_sunday) + 7)
 }
 
-/// Whether `day` is a period end: a multiple of two weeks after `as_of`, or after the first
-/// period end before the first count. A day after a missed period end still counts.
-pub fn is_period_end(state: &State, day: NaiveDate) -> bool {
-    let base = state.as_of.unwrap_or_else(|| first_period_end(state.since));
-    day >= base && (day - base).num_days() % PERIOD_DAYS == 0
+/// The last period end on or before `day` that is not yet counted, if any. Period ends fall a
+/// multiple of two weeks after `as_of`, or after the first period end before the first count.
+/// A run after a missed period end counts through that period end, so the schedule holds.
+pub fn period_end_through(state: &State, day: NaiveDate) -> Option<NaiveDate> {
+    let (base, first) = match state.as_of {
+        Some(as_of) => (as_of, 1),
+        None => (first_period_end(state.since), 0),
+    };
+    let periods = (day - base).num_days().div_euclid(PERIOD_DAYS);
+    (periods >= first).then(|| base + Days::days(periods * PERIOD_DAYS))
 }
 
 /// A day is over, and can be counted through, once the UTC date is past it.
@@ -593,14 +598,17 @@ mod tests {
         let mut state = State::new(day(12, 14), 3_678_000);
         assert_eq!(first_period_end(day(12, 14)), day(12, 27));
         assert_eq!(first_period_end(day(12, 20)), day(12, 27));
-        assert!(!is_period_end(&state, day(12, 20)));
-        assert!(is_period_end(&state, day(12, 27)));
-        assert!(!is_period_end(&state, next(3)));
+        assert_eq!(period_end_through(&state, day(12, 20)), None);
+        assert_eq!(period_end_through(&state, day(12, 27)), Some(day(12, 27)));
+        // A missed run: the next Sunday counts through the period end before it.
+        assert_eq!(period_end_through(&state, next(3)), Some(day(12, 27)));
         state.as_of = Some(day(12, 27));
-        assert!(!is_period_end(&state, next(3)));
-        assert!(is_period_end(&state, next(10)));
-        assert!(!is_period_end(&state, next(17)));
-        assert!(is_period_end(&state, next(24)));
+        assert_eq!(period_end_through(&state, next(3)), None);
+        assert_eq!(period_end_through(&state, next(10)), Some(next(10)));
+        assert_eq!(period_end_through(&state, next(17)), Some(next(10)));
+        assert_eq!(period_end_through(&state, next(24)), Some(next(24)));
+        // Two periods missed: one run counts both, through the later end.
+        assert_eq!(period_end_through(&state, next(31)), Some(next(24)));
     }
 
     #[test]

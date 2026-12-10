@@ -1,8 +1,8 @@
 #!/bin/sh
 # Adds the last two weeks' zero-indexer migrations to the totals, and writes the site's data
 # file to data/zero-indexer/zero_indexer.yaml. Cron runs it each Monday (see README); a run
-# whose Sunday is not a period end counts nothing. A period ends every second Sunday
-# 23:59:59 UTC, on send-tap's schedule. Only totals are kept; the run writes no txid.
+# counts through the last period end not yet counted, or nothing. A period ends every second
+# Sunday 23:59:59 UTC, on send-tap's schedule. Only totals are kept; the run writes no txid.
 set -eu
 cd "$(dirname "$0")"
 mkdir -p data/zero-indexer

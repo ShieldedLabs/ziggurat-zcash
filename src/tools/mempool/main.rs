@@ -268,13 +268,14 @@ async fn count_period(config: &Config, state_path: &Path, args: &Args) -> Result
     if state.as_of.is_some_and(|as_of| through <= as_of) {
         return Err(format!("already counted through {:?}", state.as_of));
     }
-    // Cron runs every Monday; only a period end is counted, as send-tap does.
-    // The state is saved so a first run with --since on any Monday sets the schedule.
-    if !count::is_period_end(&state, through) {
+    // Cron runs every Monday; a run counts through the last period end not yet counted, as
+    // send-tap does. The state is saved so a first run with --since on any Monday sets the
+    // schedule.
+    let Some(through) = count::period_end_through(&state, through) else {
         state.save(state_path).map_err(|e| e.to_string())?;
-        info!("{through} is not a period end; nothing to count");
+        info!("no period ends by {through}; nothing to count");
         return Ok(());
-    }
+    };
     let lookup = Lookup::new(&config.lookup, &config.listener.data_dir.join(PREVOUTS))?
         .ok_or("set [lookup] servers in the config")?;
     let tip = chain::median(&lookup.tips().await).ok_or("no lookup server gave its tip")?;
