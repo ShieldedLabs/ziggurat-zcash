@@ -114,6 +114,11 @@ pub fn is_sunday(day: NaiveDate) -> bool {
     day.weekday() == Weekday::Sun
 }
 
+/// A day is over, and can be counted through, once the UTC date is past it.
+pub fn is_over(day: NaiveDate, today: NaiveDate) -> bool {
+    day < today
+}
+
 /// The pool a member's value left. Sapling wins when both did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pool {
@@ -542,5 +547,13 @@ mod tests {
         assert_eq!(State::load(&dir.join("none.json")).unwrap(), None);
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(end_of_day(sunday) % 86_400, 86_399);
+    }
+
+    #[test]
+    fn only_a_past_day_is_over() {
+        let sunday = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        assert!(!is_over(sunday, sunday));
+        assert!(!is_over(sunday, sunday.pred_opt().unwrap()));
+        assert!(is_over(sunday, sunday.succ_opt().unwrap()));
     }
 }

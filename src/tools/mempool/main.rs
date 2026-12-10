@@ -244,6 +244,10 @@ async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(
     if !count::is_sunday(through) {
         return Err(format!("{through} is not a Sunday"));
     }
+    // A Sunday not yet over would advance the state past weeks still to come.
+    if !count::is_over(through, Utc::now().date_naive()) {
+        return Err(format!("{through} is not over yet (UTC)"));
+    }
     let state = match (
         count::State::load(state_path).map_err(|e| e.to_string())?,
         args.since,
@@ -292,6 +296,11 @@ async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(
             break;
         }
         from = to + 1;
+    }
+    if !blocks.last().is_some_and(|b| b.time > cutoff + 3600) {
+        return Err(format!(
+            "the lookup servers' tip {tip} does not yet reach an hour past {through}"
+        ));
     }
     let through_height = blocks
         .iter()
