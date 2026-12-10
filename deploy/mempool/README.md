@@ -101,7 +101,7 @@ An outside view of zero-indexer migrations: what gossip timing alone picks out. 
 - from `early_secs` (5) before to `window_secs` (45) after the first announcement of a flush block, a block whose height is a multiple of 60. The hub polls its tip every 30 s, so its flush comes 0 to 30 s after the block. The rest covers the trip through the indexer, Zebra and the 2 s poll,
 - and a block from the last counted one through the period's last Sunday, 23:59:59 UTC, mined it.
 
-Sapling: the tx spends Sapling notes and value leaves Sapling (`sapling_value_balance > 0`). Orchard: value leaves Orchard (`orchard_value_balance > 0`). Members of neither shape, or with no `tx` event, count as `other` in the state file only.
+Sapling: the tx spends Sapling notes and more value leaves Sapling than the fee (`sapling_value_balance > fee`). Orchard: more value leaves Orchard than the fee (`orchard_value_balance > fee`). A payment within one pool moves only the fee out of it, so it is not a migration. A tx with transparent inputs is not one either, as in send-tap, which has no prevouts for its fee. Members of neither shape, or with no `tx` event, count as `other` in the state file only.
 
 The count fetches every block of the span from the `[lookup] servers` (GetBlockRange), so the servers learn nothing of which txs it is after. The state file (`data/zero-indexer/state.json`) and the site file hold cumulative totals and no txid. The site file has one `migrations` total, Sapling plus Orchard, and no per-pool figure. Never keep a per-day or per-batch figure: at today's batch sizes it would say how many txs shared a batch.
 

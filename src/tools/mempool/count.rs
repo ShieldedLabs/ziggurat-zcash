@@ -144,13 +144,21 @@ pub enum Pool {
     Other,
 }
 
-/// From a `tx` event: Sapling if it spends Sapling notes and value leaves Sapling, Orchard if
-/// value leaves Orchard.
+/// From a `tx` event: Sapling if it spends Sapling notes and more value leaves Sapling than
+/// the fee, Orchard if more value leaves Orchard than the fee. A payment within one pool moves
+/// only the fee out of it, so it is Other. A tx with transparent inputs is Other, as in
+/// send-tap, which has no prevouts for its fee.
 pub fn pool(tx: &Value) -> Pool {
     let n = |field: &str| tx[field].as_i64().unwrap_or(0);
-    if n("sapling_spends") > 0 && n("sapling_value_balance") > 0 {
+    if n("transparent_inputs") > 0 {
+        return Pool::Other;
+    }
+    let Some(fee) = tx["fee"].as_i64() else {
+        return Pool::Other;
+    };
+    if n("sapling_spends") > 0 && n("sapling_value_balance") > fee {
         Pool::Sapling
-    } else if n("orchard_value_balance") > 0 {
+    } else if n("orchard_value_balance") > fee {
         Pool::Orchard
     } else {
         Pool::Other
@@ -410,7 +418,7 @@ mod tests {
     fn tx(t: i64, txid: &str, sapling_spends: i64, sapling: i64, orchard: i64) -> Value {
         json!({"t": t, "event": "tx", "txid": txid, "wtxid": format!("{txid}aa"),
             "sapling_spends": sapling_spends, "sapling_value_balance": sapling,
-            "orchard_value_balance": orchard})
+            "orchard_value_balance": orchard, "transparent_inputs": 0, "fee": 1000})
     }
 
     fn announced(t: i64, height: u32, peer: &str) -> Value {
@@ -449,12 +457,24 @@ mod tests {
 
     #[test]
     fn pools_by_the_value_that_left() {
+        // The fee is 1000.
         assert_eq!(pool(&tx(0, "a", 1, 5000, 0)), Pool::Sapling);
         // Value into Sapling is no Sapling migration.
         assert_eq!(pool(&tx(0, "a", 1, -5000, 0)), Pool::Other);
         assert_eq!(pool(&tx(0, "a", 0, 5000, 0)), Pool::Other);
         assert_eq!(pool(&tx(0, "a", 0, 0, 7000)), Pool::Orchard);
-        assert_eq!(pool(&tx(0, "a", 2, 1, 7000)), Pool::Sapling);
+        assert_eq!(pool(&tx(0, "a", 2, 7000, 7000)), Pool::Sapling);
+        // A payment within one pool moves only the fee out of it.
+        assert_eq!(pool(&tx(0, "a", 1, 1000, 0)), Pool::Other);
+        assert_eq!(pool(&tx(0, "a", 0, 0, 1000)), Pool::Other);
+        assert_eq!(pool(&tx(0, "a", 1, 400, 600)), Pool::Other);
+        // Transparent inputs, or no fee: Other.
+        let mut t = tx(0, "a", 0, 0, 7000);
+        t["transparent_inputs"] = json!(1);
+        assert_eq!(pool(&t), Pool::Other);
+        let mut t = tx(0, "a", 0, 0, 7000);
+        t["fee"] = Value::Null;
+        assert_eq!(pool(&t), Pool::Other);
         assert_eq!(pool(&json!({})), Pool::Other);
     }
 
@@ -488,7 +508,7 @@ mod tests {
             announced(T, 3_660_000, OTHER),
             // Past the window.
             seen(T + 46, &late, HUB),
-            tx(T + 46, &late, 1, 100, 0),
+            tx(T + 46, &late, 1, 100_000, 0),
             // Another peer was first.
             seen(T + 10, &not_hub, OTHER),
             seen(T + 11, &not_hub, HUB),
