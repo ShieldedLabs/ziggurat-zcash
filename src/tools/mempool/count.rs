@@ -1,4 +1,4 @@
-//! The weekly count of zero-indexer migrations, for the totals on shieldedlabs.net.
+//! The two-week count of zero-indexer migrations, a check on the totals on shieldedlabs.net.
 //!
 //! The zero-indexer hub sends every batch member to Shielded Labs' hub indexer, and only the
 //! hub reaches that indexer. So a tx whose first announcement came from the Zebra beside the
@@ -44,7 +44,7 @@ pub struct State {
     pub sapling: u64,
     pub orchard: u64,
     /// Members with neither shape, or whose `tx` event is missing. Not published; the
-    /// weekly check against the indexer's SendTransaction counter uses it.
+    /// two-week check against the indexer's SendTransaction counter uses it.
     pub other: u64,
 }
 
@@ -79,12 +79,12 @@ impl State {
         let as_of = self.as_of.map(|d| d.to_string()).unwrap_or_default();
         format!(
             "\
-# Migrations protected by zero-indexer, shown on /zero/zero-indexer/.
+# Migrations protected by zero-indexer, shown on /zero/zero-indexer/ once the total reaches 100.
 # One total since `since`, counted from Shielded Labs' hub-indexer: transactions the zero-indexer hub
 # published that were mined and that moved value out of the Sapling or Orchard pool.
-# Update once a week, for the week that ends Sunday 23:59 UTC. Change only `migrations`, `height`
-# and `asOf`. Never add per-day, per-pool or per-batch figures: at today's batch sizes they would
-# show how many transactions shared a batch.
+# Update every two weeks, for the two weeks that end Sunday 23:59 UTC. Change only `migrations`,
+# `height` and `asOf`. Never add per-day, per-pool or per-batch figures: at today's batch sizes they
+# would show how many transactions shared a batch.
 since: \"{since}\"  # first day counted, YYYY-MM-DD
 asOf: \"{as_of}\"  # last day counted (a Sunday), YYYY-MM-DD
 height: {height}  # last block counted
@@ -112,6 +112,23 @@ pub fn end_of_day(day: NaiveDate) -> i64 {
 
 pub fn is_sunday(day: NaiveDate) -> bool {
     day.weekday() == Weekday::Sun
+}
+
+/// Days between counts. send-tap writes the site file on the same schedule.
+pub const PERIOD_DAYS: i64 = 14;
+
+/// The first period end: the Sunday a week after the first Sunday on or after `since`, as in
+/// send-tap. A `since` on a Monday gives a first period of two full weeks.
+pub fn first_period_end(since: NaiveDate) -> NaiveDate {
+    let to_sunday = (7 - since.weekday().num_days_from_sunday()) % 7;
+    since + Days::days(i64::from(to_sunday) + 7)
+}
+
+/// Whether `day` is a period end: a multiple of two weeks after `as_of`, or after the first
+/// period end before the first count. A day after a missed period end still counts.
+pub fn is_period_end(state: &State, day: NaiveDate) -> bool {
+    let base = state.as_of.unwrap_or_else(|| first_period_end(state.since));
+    day >= base && (day - base).num_days() % PERIOD_DAYS == 0
 }
 
 /// A day is over, and can be counted through, once the UTC date is past it.
@@ -330,7 +347,7 @@ pub fn day_files(dir: &Path, first: NaiveDate, last: NaiveDate) -> (Vec<PathBuf>
     (files, missing)
 }
 
-/// Adds a week's tally to the state.
+/// Adds a period's tally to the state.
 pub fn advance(state: &State, tally: &Tally, through_height: u32, as_of: NaiveDate) -> State {
     State {
         since: state.since,
@@ -547,6 +564,23 @@ mod tests {
         assert_eq!(State::load(&dir.join("none.json")).unwrap(), None);
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(end_of_day(sunday) % 86_400, 86_399);
+    }
+
+    #[test]
+    fn period_ends_every_second_sunday() {
+        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let next = |d| NaiveDate::from_ymd_opt(2027, 1, d).unwrap();
+        let mut state = State::new(day(12, 14), 3_678_000);
+        assert_eq!(first_period_end(day(12, 14)), day(12, 27));
+        assert_eq!(first_period_end(day(12, 20)), day(12, 27));
+        assert!(!is_period_end(&state, day(12, 20)));
+        assert!(is_period_end(&state, day(12, 27)));
+        assert!(!is_period_end(&state, next(3)));
+        state.as_of = Some(day(12, 27));
+        assert!(!is_period_end(&state, next(3)));
+        assert!(is_period_end(&state, next(10)));
+        assert!(!is_period_end(&state, next(17)));
+        assert!(is_period_end(&state, next(24)));
     }
 
     #[test]

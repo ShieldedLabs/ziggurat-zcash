@@ -150,7 +150,7 @@ async fn main() -> ExitCode {
         }
     };
     if let Some(state) = &args.zero_indexer_count {
-        return match count_week(&config, state, &args).await {
+        return match count_period(&config, state, &args).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 error!("zero-indexer count failed: {e}");
@@ -226,8 +226,8 @@ async fn replay(config: &Config, path: &Path, raw: Option<&Path>) -> io::Result<
     Ok(())
 }
 
-/// The weekly zero-indexer count. See `count.rs`.
-async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(), String> {
+/// The two-week zero-indexer count. See `count.rs`.
+async fn count_period(config: &Config, state_path: &Path, args: &Args) -> Result<(), String> {
     let through = args.through.ok_or("--through is required")?;
     let site_file = args.site_file.as_deref().ok_or("--site-file is required")?;
     let zi = &config.zero_indexer;
@@ -267,6 +267,13 @@ async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(
     };
     if state.as_of.is_some_and(|as_of| through <= as_of) {
         return Err(format!("already counted through {:?}", state.as_of));
+    }
+    // Cron runs every Monday; only a period end is counted, as send-tap does.
+    // The state is saved so a first run with --since on any Monday sets the schedule.
+    if !count::is_period_end(&state, through) {
+        state.save(state_path).map_err(|e| e.to_string())?;
+        info!("{through} is not a period end; nothing to count");
+        return Ok(());
     }
     let lookup = Lookup::new(&config.lookup, &config.listener.data_dir.join(PREVOUTS))?
         .ok_or("set [lookup] servers in the config")?;

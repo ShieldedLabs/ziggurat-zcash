@@ -114,7 +114,7 @@ impl Default for WireConfig {
     }
 }
 
-/// The weekly count of zero-indexer migrations (`--zero-indexer-count`).
+/// The two-week count of zero-indexer migrations (`--zero-indexer-count`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ZeroIndexerConfig {

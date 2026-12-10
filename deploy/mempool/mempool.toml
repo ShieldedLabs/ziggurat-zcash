@@ -60,7 +60,7 @@ zats_per_action = 1000
 bytes = 100000
 
 [zero_indexer]
-# The weekly count of zero-indexer migrations (zero-indexer-count.sh, README "Zero-indexer
+# The two-week count of zero-indexer migrations (zero-indexer-count.sh, README "Zero-indexer
 # count"). A hub member is a tx the hub peer announced first, from early_secs before to
 # window_secs after the first announcement of a block whose height is a multiple of
 # flush_interval. The hub polls its tip every 30 s, so a flush comes 0 to 30 s after the block.
