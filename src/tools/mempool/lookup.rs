@@ -579,6 +579,17 @@ mod tests {
     }
 
     #[test]
+    fn range_block_reads_vtx_from_tag_7() {
+        // The same reply: `vtx` is field 7 of CompactBlock (6 is `header`), and a txid is
+        // field 2 of CompactTx.
+        let bytes = hex::decode(include_str!("testdata/block-3600000.hex").trim()).unwrap();
+        let block = <RangeBlock as prost::Message>::decode(&bytes[..]).unwrap();
+        assert_eq!(block.height, 3_600_000);
+        assert_eq!(block.vtx.len(), 1);
+        assert!(block.vtx.iter().all(|tx| tx.txid.len() == 32));
+    }
+
+    #[test]
     fn a_range_must_be_whole_and_linked() {
         let block = |height: u32, txid: u8| RangeBlock {
             height: height.into(),

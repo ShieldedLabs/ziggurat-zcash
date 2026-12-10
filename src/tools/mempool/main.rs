@@ -234,6 +234,13 @@ async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(
     let hub = zi
         .hub_peer
         .ok_or("set [zero_indexer] hub_peer in the config")?;
+    // Without the fixed peer's snapshots the hub's first announcements are missing, and the
+    // count comes out low.
+    if !config.listener.fixed_peers.contains(&hub) {
+        return Err(format!(
+            "hub_peer {hub} must also be in [listener] fixed_peers"
+        ));
+    }
     if !count::is_sunday(through) {
         return Err(format!("{through} is not a Sunday"));
     }
@@ -331,10 +338,12 @@ async fn count_week(config: &Config, state_path: &Path, args: &Args) -> Result<(
     count::report(&tally, &missing);
 
     let next = count::advance(&state, &tally, through_height, through);
-    next.save(state_path)
-        .map_err(|e| format!("{}: {e}", state_path.display()))?;
+    // The site file first: if its write fails, the state stays put and the same run can be
+    // repeated. If the state save fails after it, a repeat writes the same site file again.
     count::write_whole(site_file, &next.site_yaml())
         .map_err(|e| format!("{}: {e}", site_file.display()))?;
+    next.save(state_path)
+        .map_err(|e| format!("{}: {e}", state_path.display()))?;
     info!(
         "through block {through_height} ({through}): sapling {}, orchard {}, other {} since {}",
         next.sapling, next.orchard, next.other, next.since
