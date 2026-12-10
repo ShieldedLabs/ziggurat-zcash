@@ -103,7 +103,7 @@ An outside view of zero-indexer migrations: what gossip timing alone picks out. 
 
 Sapling: the tx spends Sapling notes and value leaves Sapling (`sapling_value_balance > 0`). Orchard: value leaves Orchard (`orchard_value_balance > 0`). Members of neither shape, or with no `tx` event, count as `other` in the state file only.
 
-The count fetches every block of the span from the `[lookup] servers` (GetBlockRange), so the servers learn nothing of which txs it is after. The state file (`data/zero-indexer/state.json`) and the site file hold cumulative totals and no txid. Never keep a per-day or per-batch figure: at today's batch sizes it would say how many txs shared a batch.
+The count fetches every block of the span from the `[lookup] servers` (GetBlockRange), so the servers learn nothing of which txs it is after. The state file (`data/zero-indexer/state.json`) and the site file hold cumulative totals and no txid. The site file has one `migrations` total, Sapling plus Orchard, and no per-pool figure. Never keep a per-day or per-batch figure: at today's batch sizes it would say how many txs shared a batch.
 
 1. The first run, after the fixed peer has been up a full day, sets the first day counted and its first block: `./zero-indexer-count.sh --since 2026-12-14 --start-height <first block of that day, UTC>`.
 2. Then each Monday: `30 1 * * 1 /root/mempool/zero-indexer-count.sh >> /root/mempool/zero-indexer-count.log 2>&1`. The last counted block needs 10 confirmations, so the run waits until after midnight.

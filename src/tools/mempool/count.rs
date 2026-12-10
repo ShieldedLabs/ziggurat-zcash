@@ -80,20 +80,19 @@ impl State {
         format!(
             "\
 # Migrations protected by zero-indexer, shown on /zero/zero-indexer/.
-# Totals since `since`, counted from Shielded Labs' hub-indexer: transactions the zero-indexer hub
-# published and the chain mined. Update once a week, for the week that ends Sunday 23:59 UTC.
-# Change only the totals, `height` and `asOf`. Never add per-day or per-batch figures: at today's
-# batch sizes they would show how many transactions shared a batch.
-since: \"{since}\"      # first day counted, YYYY-MM-DD
-asOf: \"{as_of}\"       # last day counted (a Sunday), YYYY-MM-DD
-height: {height}      # last block counted
-sapling: {sapling}  # Sapling migrations: value left the Sapling pool
-orchard: {orchard}  # Orchard migrations: value left the Orchard pool
+# One total since `since`, counted from Shielded Labs' hub-indexer: transactions the zero-indexer hub
+# published that were mined and that moved value out of the Sapling or Orchard pool.
+# Update once a week, for the week that ends Sunday 23:59 UTC. Change only `migrations`, `height`
+# and `asOf`. Never add per-day, per-pool or per-batch figures: at today's batch sizes they would
+# show how many transactions shared a batch.
+since: \"{since}\"  # first day counted, YYYY-MM-DD
+asOf: \"{as_of}\"  # last day counted (a Sunday), YYYY-MM-DD
+height: {height}  # last block counted
+migrations: {migrations}  # Sapling and Orchard migrations combined
 ",
             since = self.since,
             height = self.height,
-            sapling = self.sapling,
-            orchard = self.orchard,
+            migrations = self.sapling + self.orchard,
         )
     }
 }
@@ -531,8 +530,9 @@ mod tests {
         assert!(yaml.contains("since: \"2026-12-14\""));
         assert!(yaml.contains("asOf: \"2026-12-20\""));
         assert!(yaml.contains("height: 3701000"));
-        assert!(yaml.contains("sapling: 3  #"));
-        assert!(yaml.contains("orchard: 2  #"));
+        assert!(yaml.contains("migrations: 5  #"));
+        assert!(!yaml.contains("sapling:"));
+        assert!(!yaml.contains("orchard:"));
         assert!(!yaml.contains("other"));
         let dir = std::env::temp_dir().join(format!("zi-state-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
