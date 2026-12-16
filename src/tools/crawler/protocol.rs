@@ -11,7 +11,7 @@ use tokio_util::codec::Framed;
 use tracing::*;
 use ziggurat_zcash::{
     protocol::{
-        message::{constants::NU7_PROTOCOL_VERSION, Message},
+        message::{constants::NU8_PROTOCOL_VERSION, Message},
         payload::{block::Headers, Addr, VarStr, Version},
     },
     tools::synthetic_node::MessageCodec,
@@ -130,7 +130,7 @@ impl Handshake for Crawler {
         let mut framed_stream = Framed::new(self.borrow_stream(&mut conn), MessageCodec::default());
 
         let mut own_version =
-            Version::new(conn_addr, own_listening_addr).with_version(NU7_PROTOCOL_VERSION);
+            Version::new(conn_addr, own_listening_addr).with_version(NU8_PROTOCOL_VERSION);
         own_version.user_agent = VarStr(self.user_agent.clone());
         framed_stream.send(Message::Version(own_version)).await?;
 

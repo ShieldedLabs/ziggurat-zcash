@@ -33,7 +33,7 @@ OPTIONS:
 
 ## Census
 
-The crawler advertises protocol version 170190 (NU7) and the user agent `/zero-census:0.1.0/` (change it with `--user-agent`).
+The crawler advertises protocol version 170210 (NU8) and the user agent `/zero-census:0.1.0/` (change it with `--user-agent`).
 
 - `--export-dir <dir>` writes `census-<UTC start>.ndjson.gz` after each crawl interval and on exit. Each write replaces the file of the same run. The file has one JSON line per node that sent its Version message: `ip`, `port`, `protocol_version`, `user_agent`, `services`, `start_height`, `relay`, `first_seen`, `last_seen`, `handshake_ms`, `chain`, `clock_offset_s`, `attempts`, `versions`. `clock_offset_s` is the node's clock minus ours at its latest Version, including the message's travel time. Zebra rounds its time down to 5 minutes. `versions` of `attempts` is roughly how often the node let us in. `versions` counts Version messages, capped at `attempts`, because a peer can send two on one connection. `attempts` also counts dials the crawler refused itself, at its connection limit or while already connecting, so that share can read low.
 - With `--export-dir`, `unanswered-<UTC start>.ndjson.gz` has one line per attempted address that sent no Version: `ip`, `port`, `attempts`, `tcp_connected` (on any attempt), `reason` (of the latest attempt). It is written with the census.
