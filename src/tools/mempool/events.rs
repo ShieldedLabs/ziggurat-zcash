@@ -12,7 +12,10 @@ use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tracing::warn;
-use zebra_chain::transaction::{zip317, Transaction};
+use zebra_chain::{
+    transaction::{zip317, Transaction},
+    transparent::{OutPoint, Utxo},
+};
 use ziggurat_zcash::protocol::payload::{inv::InvHash, Hash};
 
 use crate::lookup::FeeSource;
@@ -111,7 +114,8 @@ impl TxSummary {
             (None, FeeSource::Unknown)
         } else {
             let fee = tx
-                .value_balance(&Default::default())
+                // No transparent input, legacy or post-quantum, so no UTXO is needed.
+                .value_balance(&std::collections::HashMap::<OutPoint, Utxo>::new())
                 .ok()
                 .and_then(|balance| balance.remaining_transaction_value().ok())
                 .map(i64::from);
