@@ -12,7 +12,7 @@ use std::{
 use flate2::read::GzDecoder;
 use rand::seq::SliceRandom;
 use serde::Deserialize;
-use ziggurat_zcash::protocol::message::constants::NU7_PROTOCOL_VERSION;
+use ziggurat_zcash::protocol::message::constants::NU8_PROTOCOL_VERSION;
 
 /// The census fields the listener needs.
 #[derive(Debug, Deserialize)]
@@ -54,7 +54,8 @@ pub fn census_candidates(path: &Path) -> io::Result<Vec<SocketAddr>> {
         let Ok(record) = serde_json::from_str::<CensusRecord>(&line?) else {
             continue;
         };
-        if record.chain != "zcash" || record.protocol_version < NU7_PROTOCOL_VERSION {
+        // A node below the NU8 version is off the chain once NU8 is active.
+        if record.chain != "zcash" || record.protocol_version < NU8_PROTOCOL_VERSION {
             continue;
         }
         let addr = SocketAddr::new(record.ip, record.port);
@@ -223,12 +224,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mempool-peers-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let lines = [
-            r#"{"ip":"10.0.0.1","port":8233,"protocol_version":170190,"user_agent":"/Zebra:7.0.0/","chain":"zcash"}"#,
-            r#"{"ip":"10.0.0.2","port":8233,"protocol_version":170190,"user_agent":"/Zebra:7.0.0/","chain":"zcash"}"#,
-            r#"{"ip":"10.0.0.3","port":8233,"protocol_version":170190,"user_agent":"/Zakura:1.8.0/","chain":"zcash"}"#,
-            r#"{"ip":"10.0.0.4","port":8233,"protocol_version":170140,"user_agent":"/Zebra:6.0.0/","chain":"zcash"}"#,
-            r#"{"ip":"10.0.0.5","port":8233,"protocol_version":170190,"user_agent":"/MagicBean:6.3.0/","chain":"zcash"}"#,
-            r#"{"ip":"10.0.0.6","port":16125,"protocol_version":170190,"user_agent":"/Zebra:7.0.0/","chain":"flux"}"#,
+            r#"{"ip":"10.0.0.1","port":8233,"protocol_version":170210,"user_agent":"/Zebra:8.0.0/","chain":"zcash"}"#,
+            r#"{"ip":"10.0.0.2","port":8233,"protocol_version":170210,"user_agent":"/Zebra:8.0.0/","chain":"zcash"}"#,
+            r#"{"ip":"10.0.0.3","port":8233,"protocol_version":170210,"user_agent":"/Zakura:1.8.0/","chain":"zcash"}"#,
+            r#"{"ip":"10.0.0.4","port":8233,"protocol_version":170190,"user_agent":"/Zebra:7.2.0/","chain":"zcash"}"#,
+            r#"{"ip":"10.0.0.5","port":8233,"protocol_version":170210,"user_agent":"/MagicBean:6.3.0/","chain":"zcash"}"#,
+            r#"{"ip":"10.0.0.6","port":16125,"protocol_version":170210,"user_agent":"/Zebra:8.0.0/","chain":"flux"}"#,
         ];
         for name in [
             "census-20261101T000000Z.ndjson.gz",
