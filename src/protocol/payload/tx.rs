@@ -178,7 +178,10 @@ mod tests {
         assert_eq!(parsed.ironwood_actions().count(), 5);
         assert!(!parsed.has_transparent_inputs());
         let fee = parsed
-            .value_balance(&Default::default())
+            .value_balance(&std::collections::HashMap::<
+                zebra_chain::transparent::OutPoint,
+                zebra_chain::transparent::Utxo,
+            >::new())
             .unwrap()
             .remaining_transaction_value()
             .unwrap();
@@ -186,6 +189,44 @@ mod tests {
         assert!(
             matches!(payload.inv_hash(), InvHash::MsgWtx(w) if w.id == Hash::new(parsed.hash().0))
         );
+    }
+
+    /// Two V7 transactions (ZIP 248, NU8) from zcash/zcash-test-vectors, `zip_0248_tx.py` at
+    /// commit dcd4c78e, scenarios `transparent_1in_1out` and `transparent_2in_3out`: bytes,
+    /// txid and authorizing data digest.
+    const V7_VECTORS: [(&str, &str, &str); 2] = [
+        (
+            "0700008020a387879230e1428d61990502000010270000000000000500f0d8ffffffffffff01000040015b0ce152a8049e294c4d6e66b164939daffa2ef6ee6921481cdd86b3cc4318d9614fc820905d042b015d1a241851580000075251006a535352000001cfb1cd010000040100016a",
+            "c8bc555c7f0ca2de9ba6a5b72537ad74e83902b6bb0fca53055a7bda8d5e90c6",
+            "5393de2bc6c59738d69b5d7e3c1b52d0ca591818ebb3b4c33da920ea8e55a824",
+        ),
+        (
+            "0700008020a387879230e1423e38d10a020000983a000000000000050068c5ffffffffffff0100008402421c69378af1e40f64e125946f62c2fa7b2fecbcb64b6968912a6381ce3dc166d56a1d62f5a8d755d59af80d06a745f44ab023752cb5b406ed8985e18130ab33362697b0e4e4c763ccb8f676495c222f033d24a723e7320000056a63535200c2e68955201900000863ac0063ac655253376b2542b82e000004ac636a000000acd20b180100001601000963635353006a00635101000752655165526352",
+            "163e8b4d0335f7affa4400fc2fc28c25b8dffc8169b4f0de8b6c9943da5c7e18",
+            "77da6041f967e6416376dad184107e1c5fb209c5e48003f4230f342475a6e490",
+        ),
+    ];
+
+    #[test]
+    fn v7_txs_parse_and_keep_their_ids() {
+        for (raw, txid, auth_digest) in V7_VECTORS {
+            let raw = hex::decode(raw).unwrap();
+            let tx = Tx::decode_payload(&mut Cursor::new(&raw[..]));
+            let parsed = tx.transaction().expect("a V7 transaction parses");
+            assert_eq!(parsed.version(), 7);
+            assert_eq!(tx.raw(), &raw[..]);
+            assert_eq!(hex::encode(parsed.hash().0), txid);
+            match tx.inv_hash() {
+                InvHash::MsgWtx(wtx) => {
+                    assert_eq!(wtx.id, Hash::new(parsed.hash().0));
+                    assert_eq!(
+                        wtx.auth_digest,
+                        Hash::new(<[u8; 32]>::try_from(hex::decode(auth_digest).unwrap()).unwrap())
+                    );
+                }
+                other => panic!("a V7 transaction has a wtxid, got {other:?}"),
+            }
+        }
     }
 
     #[test]
