@@ -11,7 +11,7 @@ use pea2pea::{
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::codec::Framed;
 use ziggurat_zcash::protocol::{
-    message::{constants::NU7_PROTOCOL_VERSION, Message},
+    message::{constants::NU8_PROTOCOL_VERSION, Message},
     payload::{block::Headers, Addr, VarStr, Version},
 };
 
@@ -110,7 +110,7 @@ impl Handshake for Listener {
         let mut framed = Framed::new(self.borrow_stream(&mut conn), codec);
 
         let mut version =
-            Version::new(addr, ([127, 0, 0, 1], 0).into()).with_version(NU7_PROTOCOL_VERSION);
+            Version::new(addr, ([127, 0, 0, 1], 0).into()).with_version(NU8_PROTOCOL_VERSION);
         version.user_agent = VarStr(self.user_agent.clone());
         version.relay = true;
         framed.send(Message::Version(version)).await?;

@@ -25,7 +25,7 @@ use tokio::{
 use tracing::{debug, error, info};
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use ziggurat_zcash::protocol::{
-    message::{constants::NU7_PROTOCOL_VERSION, Message},
+    message::{constants::NU8_PROTOCOL_VERSION, Message},
     payload::{
         block::{Headers, LocatorHashes},
         inv::{Inv, InvHash},
@@ -437,7 +437,7 @@ async fn run(config: Config) -> Result<(), String> {
             peers::newest_census(&listener_config.census_dir).map_err(|e| e.to_string())?;
         let candidates = peers::census_candidates(&census).map_err(|e| e.to_string())?;
         info!(
-            "{} Zebra and Zakura NU7 peers in {}",
+            "{} Zebra and Zakura NU8 peers in {}",
             candidates.len(),
             census.display()
         );
@@ -445,7 +445,9 @@ async fn run(config: Config) -> Result<(), String> {
     } else {
         listener_config.peers.clone()
     };
-    if candidates.is_empty() {
+    // Before NU8 activates a census may hold no node at the NU8 version yet. The fixed peers
+    // are dialed whatever the census holds, so they are enough to start with.
+    if !peers::any_to_dial(&candidates, &listener_config.fixed_peers) {
         return Err("no peers to connect to".into());
     }
 
@@ -1580,7 +1582,7 @@ impl Core {
 /// Zebra and Zakura drop a peer that asks with a version other than the negotiated one.
 fn headers_request(hashes: Vec<Hash>, theirs: u32) -> LocatorHashes {
     LocatorHashes {
-        version: ProtocolVersion(theirs.min(NU7_PROTOCOL_VERSION)),
+        version: ProtocolVersion(theirs.min(NU8_PROTOCOL_VERSION)),
         ..LocatorHashes::new(hashes, Hash::zeroed())
     }
 }
@@ -2148,9 +2150,10 @@ mod tests {
     #[test]
     fn a_headers_request_carries_the_negotiated_version() {
         let version = |theirs| headers_request(Vec::new(), theirs).version.0;
-        assert_eq!(version(NU7_PROTOCOL_VERSION), NU7_PROTOCOL_VERSION);
+        assert_eq!(version(NU8_PROTOCOL_VERSION), NU8_PROTOCOL_VERSION);
+        assert_eq!(version(170_190), 170_190);
         assert_eq!(version(170_160), 170_160);
-        assert_eq!(version(NU7_PROTOCOL_VERSION + 10), NU7_PROTOCOL_VERSION);
+        assert_eq!(version(NU8_PROTOCOL_VERSION + 10), NU8_PROTOCOL_VERSION);
     }
 
     #[tokio::test]
