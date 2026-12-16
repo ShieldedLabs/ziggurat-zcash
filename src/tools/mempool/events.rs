@@ -127,8 +127,9 @@ impl TxSummary {
             wtxid: ids.wtxid,
             version: tx.version(),
             size,
-            transparent_inputs: tx.inputs().len(),
-            transparent_outputs: tx.outputs().len(),
+            // A V7 transaction's post-quantum inputs and outputs are transparent too (ZIP 248).
+            transparent_inputs: tx.inputs().len() + tx.pq_spent_outpoints().count(),
+            transparent_outputs: tx.outputs().len() + tx.pq_output_count(),
             sprout_joinsplits: tx.joinsplit_count(),
             sapling_spends: tx.sapling_spends_count(),
             sapling_outputs: tx.sapling_outputs().count(),
@@ -144,6 +145,7 @@ impl TxSummary {
                 .outputs()
                 .iter()
                 .map(|output| i64::from(output.value()))
+                .chain(tx.pq_outputs().iter().map(|output| i64::from(output.value)))
                 .sum(),
             expiry_height: tx.expiry_height().map(|height| height.0),
         }
@@ -328,6 +330,7 @@ mod tests {
     use std::io::{BufRead, BufReader};
 
     use flate2::read::MultiGzDecoder;
+    use zebra_chain::serialization::ZcashDeserialize;
     use ziggurat_zcash::protocol::payload::inv::WtxId;
 
     use super::*;
@@ -348,6 +351,26 @@ mod tests {
         assert!(ids.wtxid.starts_with(&ids.txid));
         assert!(ids.wtxid[64..].starts_with("cd"));
         assert!(TxIds::from_inv(&InvHash::Block(Hash::zeroed())).is_none());
+    }
+
+    /// The `pq_mixed` V7 vector: 2 legacy and 3 post-quantum inputs, 1 legacy and 2
+    /// post-quantum outputs. The summary counts both kinds as transparent.
+    #[test]
+    fn summary_counts_post_quantum_inputs_and_outputs() {
+        let raw = hex::decode(include_str!("testdata/v7-pq-mixed-tx.hex").trim()).unwrap();
+        let tx = Transaction::zcash_deserialize(&raw[..]).unwrap();
+        let ids = TxIds {
+            txid: tx.hash().to_string(),
+            wtxid: String::new(),
+        };
+        let summary = TxSummary::new(ids, &tx, raw.len());
+        assert_eq!(summary.version, 7);
+        assert_eq!(summary.transparent_inputs, 5);
+        assert_eq!(summary.transparent_outputs, 3);
+        assert_eq!(summary.transparent_output_value, 96_063_238_686_556);
+        // The fee needs the spent coins' values, so the lookup fills it in.
+        assert_eq!(summary.fee, None);
+        assert_eq!(summary.fee_source, FeeSource::Unknown);
     }
 
     #[test]

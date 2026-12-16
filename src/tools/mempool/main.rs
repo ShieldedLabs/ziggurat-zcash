@@ -437,7 +437,7 @@ async fn run(config: Config) -> Result<(), String> {
             peers::newest_census(&listener_config.census_dir).map_err(|e| e.to_string())?;
         let candidates = peers::census_candidates(&census).map_err(|e| e.to_string())?;
         info!(
-            "{} Zebra and Zakura NU7 peers in {}",
+            "{} Zebra and Zakura NU8 peers in {}",
             candidates.len(),
             census.display()
         );
@@ -445,7 +445,9 @@ async fn run(config: Config) -> Result<(), String> {
     } else {
         listener_config.peers.clone()
     };
-    if candidates.is_empty() {
+    // Before NU8 activates a census may hold no node at the NU8 version yet. The fixed peers
+    // are dialed whatever the census holds, so they are enough to start with.
+    if !peers::any_to_dial(&candidates, &listener_config.fixed_peers) {
         return Err("no peers to connect to".into());
     }
 

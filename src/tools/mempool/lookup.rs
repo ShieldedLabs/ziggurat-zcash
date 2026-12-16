@@ -443,18 +443,40 @@ async fn get_transaction(channel: Channel, txid: transaction::Hash) -> Result<Ve
     if tx.hash() != txid {
         return Err(format!("server sent {} instead", tx.hash()));
     }
-    Ok(tx.outputs().iter().map(|o| i64::from(o.value())).collect())
+    Ok(output_values(&tx))
+}
+
+/// The value of each transparent output, by output index: the legacy outputs, then a V7
+/// transaction's post-quantum outputs. Post-quantum output `j` has the index
+/// `tx.outputs().len() + j`, and an outpoint names either kind by that index.
+fn output_values(tx: &Transaction) -> Vec<i64> {
+    tx.outputs()
+        .iter()
+        .map(|o| i64::from(o.value()))
+        .chain(tx.pq_outputs().iter().map(|o| i64::from(o.value)))
+        .collect()
 }
 
 /// The fee from the spent outputs' values. Every parent must be in `values`.
 pub fn fee(tx: &Transaction, values: &HashMap<transaction::Hash, Vec<i64>>) -> Result<i64, String> {
-    let mut outputs = HashMap::new();
-    for outpoint in tx.spent_outpoints() {
-        let value = values
+    fee_with(tx, |outpoint| {
+        values
             .get(&outpoint.hash)
             .and_then(|v| v.get(outpoint.index as usize))
+            .copied()
+    })
+}
+
+/// The fee, with `value_of` giving the value of each spent output, legacy or post-quantum.
+fn fee_with(
+    tx: &Transaction,
+    value_of: impl Fn(&transparent::OutPoint) -> Option<i64>,
+) -> Result<i64, String> {
+    let mut outputs = HashMap::new();
+    for outpoint in tx.spent_outpoints() {
+        let value = value_of(&outpoint)
             .ok_or_else(|| format!("{} has no output {}", outpoint.hash, outpoint.index))?;
-        let amount = Amount::<NonNegative>::try_from(*value).map_err(|e| e.to_string())?;
+        let amount = Amount::<NonNegative>::try_from(value).map_err(|e| e.to_string())?;
         outputs.insert(
             outpoint,
             transparent::Output::new(amount, transparent::Script::new(&[])),
@@ -549,6 +571,44 @@ mod tests {
         let first = tx.spent_outpoints().next().unwrap();
         values.remove(&first.hash);
         assert!(fee(&tx, &values).is_err());
+    }
+
+    // The `pq_mixed` V7 transaction (ZIP 248, NU8) from zcash/zcash-test-vectors,
+    // `zip_0248_tx.py` at commit dcd4c78e: 2 legacy and 3 post-quantum inputs, 1 legacy and
+    // 2 post-quantum outputs.
+    const PQ_MIXED_TX: &str = include_str!("testdata/v7-pq-mixed-tx.hex");
+    // The values of the coins it spends, in input order: the vector's `amounts`, then the
+    // values of its `pq_spent_coins`.
+    const PQ_MIXED_SPENT: [i64; 5] = [
+        980_503_740_269,
+        3_084_861_985_813,
+        22_471_336_129_308,
+        58_869_362_473_683,
+        10_657_174_367_483,
+    ];
+
+    #[test]
+    fn output_values_list_post_quantum_outputs_after_legacy_ones() {
+        let tx = tx(PQ_MIXED_TX.trim());
+        assert_eq!((tx.outputs().len(), tx.pq_output_count()), (1, 2));
+        assert_eq!(
+            output_values(&tx),
+            [4_806_216_689_157, 18_343_120_504_341, 72_913_901_493_058]
+        );
+    }
+
+    #[test]
+    fn fee_with_post_quantum_inputs_and_outputs() {
+        let tx = tx(PQ_MIXED_TX.trim());
+        assert_eq!((tx.inputs().len(), tx.pq_spent_outpoints().count()), (2, 3));
+        let spent: HashMap<transparent::OutPoint, i64> =
+            tx.spent_outpoints().zip(PQ_MIXED_SPENT).collect();
+        // The fee the transaction declares in its header.
+        assert_eq!(fee_with(&tx, |o| spent.get(o).copied()), Ok(10_000));
+
+        // A parent known by its legacy outputs alone has no value for a post-quantum coin.
+        let pq_spend = tx.pq_spent_outpoints().next().unwrap();
+        assert!(fee_with(&tx, |o| (*o != pq_spend).then(|| spent[o])).is_err());
     }
 
     #[test]

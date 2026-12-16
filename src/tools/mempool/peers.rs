@@ -43,7 +43,9 @@ pub fn newest_census(dir: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// Reads Zcash Zebra and Zakura nodes on the NU7 protocol from a census file.
+/// Reads Zcash Zebra and Zakura nodes at the NU8 protocol version (170210) or higher from a
+/// census file. Nodes that advertised a lower version are left out, so the list can be empty
+/// for a census taken before NU8 nodes were common.
 ///
 /// Zebra and Zakura nodes alternate, each list shuffled, so any prefix spreads across both.
 pub fn census_candidates(path: &Path) -> io::Result<Vec<SocketAddr>> {
@@ -70,6 +72,11 @@ pub fn census_candidates(path: &Path) -> io::Result<Vec<SocketAddr>> {
     zebra.shuffle(&mut rng);
     zakura.shuffle(&mut rng);
     Ok(interleave(zebra, zakura))
+}
+
+/// Whether the listener has a peer to dial: a census candidate or a fixed peer.
+pub fn any_to_dial(candidates: &[SocketAddr], fixed: &[SocketAddr]) -> bool {
+    !candidates.is_empty() || !fixed.is_empty()
 }
 
 fn interleave(a: Vec<SocketAddr>, b: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -247,6 +254,19 @@ mod tests {
         // Zebra, Zakura, Zebra.
         assert_eq!(candidates[1], addr(3));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A census with no node at the NU8 version leaves the fixed peers to start with.
+    #[test]
+    fn fixed_peers_start_the_listener_without_candidates() {
+        assert!(!any_to_dial(&[], &[]));
+        assert!(any_to_dial(&[addr(1)], &[]));
+        assert!(any_to_dial(&[], &[addr(9)]));
+
+        let mut set =
+            PeerSet::new(Vec::new(), 8, Duration::from_secs(120), 2).with_fixed(&[addr(9)]);
+        assert!(set.targets().is_empty());
+        assert_eq!(set.due(Instant::now(), |_| false), vec![addr(9)]);
     }
 
     #[test]
