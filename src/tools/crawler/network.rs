@@ -36,6 +36,9 @@ const MAX_KNOWN_NODES: usize = 100_000;
 const MAX_KNOWN_PER_OPERATOR: usize = 1_000;
 /// How long a port that took a connection is held without a Version before votes can move it.
 const PORT_TRIAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The ports of one host dialed inside `PORT_TRIAL`. In a live run 290 of the 294 hosts that
+/// took a connection did so on one of the first three.
+const MAX_PORTS_PER_TRIAL: usize = 3;
 /// Gossip entries kept from one operator's network: four full sources' worth.
 const MAX_GOSSIP_PER_OPERATOR: usize = 4 * MAX_GOSSIP_PER_SOURCE;
 
@@ -241,7 +244,8 @@ pub fn is_public(addr: &SocketAddr) -> bool {
 /// of the last, whatever became of it, and one port per IP at a time: the one that the most
 /// operators name (`named_by`), 8233 in a tie. A port that takes a connection is held for
 /// `PORT_TRIAL`, and for as long after that as it sends Versions. One that takes none is not,
-/// since the first dial comes when few peers have named the host. Peers name dozens of ports for some IPs, and trying them all
+/// since the first dial comes when few peers have named the host. A host is dialed on at most
+/// `MAX_PORTS_PER_TRIAL` ports inside `PORT_TRIAL`. Peers name dozens of ports for some IPs, and trying them all
 /// would be a port scan. `order` is the caller's preference, most wanted first.
 pub fn due_politely(
     nodes: &HashMap<SocketAddr, KnownNode>,
@@ -249,21 +253,32 @@ pub fn due_politely(
     order: Vec<(Retry, SocketAddr)>,
     now: Instant,
 ) -> Vec<SocketAddr> {
+    let recent = |at: Instant| now.saturating_duration_since(at) < PORT_TRIAL;
+    let mut tried: HashMap<_, usize> = HashMap::new();
+    for (addr, node) in nodes {
+        if node.last_attempt.is_some_and(recent) {
+            *tried.entry(addr.ip().to_canonical()).or_default() += 1;
+        }
+    }
     let mut latest: HashMap<[u8; 16], Instant> = HashMap::new();
     let mut ports = HashMap::new();
     for (addr, node) in nodes {
         // A port that connects without a Version can be a node with full slots, or no node.
-        let connects = node
-            .last_connected
-            .is_some_and(|at| now.saturating_duration_since(at) < PORT_TRIAL);
+        let connects = node.last_connected.is_some_and(recent);
+        let ip = addr.ip().to_canonical();
+        let may_dial = node.last_attempt.is_some_and(recent)
+            || tried
+                .get(&ip)
+                .is_none_or(|ports| *ports < MAX_PORTS_PER_TRIAL);
         let rank = (
             node.on_trial(now),
+            may_dial,
             named_by.get(addr).copied().unwrap_or(0),
             connects,
             addr.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT,
             Reverse(addr.port()),
         );
-        let best = ports.entry(addr.ip().to_canonical()).or_insert(rank);
+        let best = ports.entry(ip).or_insert(rank);
         *best = (*best).max(rank);
         for at in [
             node.last_attempt,
@@ -514,6 +529,17 @@ mod tests {
         assert_eq!(due(&nodes, &votes, rested), [8233]);
         // A dead port is not left for one that fewer name, so a crawl never walks the ports.
         assert_eq!(due(&nodes, &[(9000, 5), (8233, 1)], rested), [9000]);
+
+        // A fourth port waits until one of the three tried has rested for a day.
+        let mut four = HashMap::new();
+        for port in 1..=4 {
+            four.insert(at(port), KnownNode::default());
+            if port < 4 {
+                four.get_mut(&at(port)).unwrap().dial_started(start);
+            }
+        }
+        assert_eq!(due(&four, &[(4, 50), (2, 3)], rested), [2]);
+        assert_eq!(due(&four, &[(4, 50), (2, 3)], start + PORT_TRIAL), [4]);
 
         // A connect holds the port, whatever peers say next, also under the mapped form of the IP.
         nodes.get_mut(&at(9000)).unwrap().tcp_connected(start);
