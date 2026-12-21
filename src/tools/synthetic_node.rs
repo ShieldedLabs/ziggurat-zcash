@@ -483,13 +483,20 @@ pub struct MessageCodec {
 
 impl Default for MessageCodec {
     fn default() -> Self {
+        Self::with_max_message_len(MAX_MESSAGE_LEN)
+    }
+}
+
+impl MessageCodec {
+    /// A codec that refuses a message longer than `len` bytes before it reads the body.
+    pub fn with_max_message_len(len: usize) -> Self {
         Self {
             codec: LengthDelimitedCodec::builder()
                 .length_adjustment(24)
                 .length_field_offset(16)
                 .little_endian()
                 .num_skip(0)
-                .max_frame_length(MAX_MESSAGE_LEN)
+                .max_frame_length(len)
                 .new_codec(),
         }
     }

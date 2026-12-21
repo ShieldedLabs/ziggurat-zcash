@@ -320,7 +320,7 @@ async fn main() {
                 if let Some(node) = crawler.known_network.nodes.write().get_mut(&addr) {
                     node.state = ConnectionState::Disconnected;
                     node.last_disconnected = Some(Instant::now());
-                    if !node.answered_dial {
+                    if !node.answered_dial() {
                         node.last_failure = Some("no Version within 3 min".into());
                     }
                 }

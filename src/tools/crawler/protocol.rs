@@ -24,6 +24,11 @@ pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
 pub const MAIN_LOOP_INTERVAL_SECS: u64 = 20;
 pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
+/// The longest message read, in bytes. A full Addr message is 30 KB, and no other message the
+/// crawler uses is longer.
+const MAX_MESSAGE_LEN: usize = 64 * 1024;
+/// The characters kept of a node's user agent, which the node can make as long as a message.
+const MAX_USER_AGENT_CHARS: usize = 256;
 /// The protocol's limit on the addresses in one Addr message.
 const MAX_ADDRS_PER_MESSAGE: usize = 1_000;
 
@@ -146,11 +151,14 @@ impl Handshake for Crawler {
 
 #[async_trait::async_trait]
 impl Reading for Crawler {
+    // Bounds what one peer can have waiting.
+    const MESSAGE_QUEUE_DEPTH: usize = 16;
+
     type Message = Message;
     type Codec = MessageCodec;
 
     fn codec(&self, _addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        Default::default()
+        MessageCodec::with_max_message_len(MAX_MESSAGE_LEN)
     }
 
     async fn process_message(&self, source: SocketAddr, message: Self::Message) -> io::Result<()> {
@@ -166,10 +174,9 @@ impl Reading for Crawler {
                         .filter(|addr| is_public(&addr.addr))
                         .cloned()
                         .collect();
-                    let listening_addrs: Vec<_> = public.iter().map(|addr| addr.addr).collect();
                     // Gossip first: an address nobody names is forgotten.
-                    self.known_network.add_gossip(source, &public);
-                    self.known_network.add_addrs(source, &listening_addrs);
+                    let kept = self.known_network.add_gossip(source, &public);
+                    self.known_network.add_addrs(source, &kept);
                 }
 
                 // Disconnect after getting more than 1 addresses or if the received address is
@@ -206,7 +213,8 @@ impl Reading for Crawler {
                         ver.start_height,
                     );
                     known_node.protocol_version = Some(ver.version);
-                    known_node.user_agent = Some(ver.user_agent);
+                    let user_agent = ver.user_agent.0.chars().take(MAX_USER_AGENT_CHARS);
+                    known_node.user_agent = Some(VarStr(user_agent.collect()));
                     known_node.services = Some(ver.services);
                     known_node.start_height = Some(ver.start_height);
                     known_node.relay = Some(ver.relay);
@@ -250,7 +258,7 @@ impl Disconnect for Crawler {
     /// Records peers that close the connection before they send their Version message.
     async fn handle_disconnect(&self, addr: SocketAddr) {
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            if !known_node.answered_dial {
+            if !known_node.answered_dial() {
                 known_node.last_failure = Some("closed before Version".into());
             }
             known_node.state = ConnectionState::Disconnected;
@@ -263,7 +271,23 @@ impl Disconnect for Crawler {
 mod tests {
     use ziggurat_zcash::protocol::payload::addr::NetworkAddr;
 
+    use tokio_util::codec::{Decoder, Encoder};
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_full_addr_message_is_read_and_a_longer_one_is_refused() {
+        let crawler = Crawler::new("/test/".into()).await;
+        let addr: SocketAddr = ([192, 0, 2, 1], 8233).into();
+        let read = |addrs: usize| {
+            let message = Message::Addr(Addr::new(vec![NetworkAddr::new(addr); addrs]));
+            let mut bytes = bytes::BytesMut::new();
+            MessageCodec::default().encode(message, &mut bytes).unwrap();
+            Reading::codec(&crawler, addr, ConnectionSide::Initiator).decode(&mut bytes)
+        };
+        assert!(read(MAX_ADDRS_PER_MESSAGE).unwrap().is_some());
+        assert!(read(3 * MAX_ADDRS_PER_MESSAGE).is_err());
+    }
 
     #[tokio::test]
     async fn version_and_addr_messages_reach_the_export() {
@@ -277,7 +301,8 @@ mod tests {
             .insert(source, Default::default());
 
         // The reply fails, because the connection is absent.
-        let version = Version::new(source, other);
+        let mut version = Version::new(source, other);
+        version.user_agent = VarStr("é".repeat(60_000));
         let _ = crawler
             .process_message(source, Message::Version(version))
             .await;
@@ -297,6 +322,7 @@ mod tests {
 
         let node = crawler.known_network.nodes()[&source].clone();
         assert_eq!(node.versions, 1);
+        assert_eq!(node.user_agent.unwrap().0.len(), 2 * MAX_USER_AGENT_CHARS);
         assert!(node.clock_offset_s.unwrap().abs() <= 1);
         assert!(crawler.known_network.gossip.read()[&source].contains_key(&other));
     }

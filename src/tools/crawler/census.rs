@@ -283,8 +283,6 @@ struct Funnel<'a> {
     attempted: usize,
     /// TCP connected, and our Version message sent.
     connected: usize,
-    /// Sent their Version message.
-    answered: usize,
     /// Why attempted nodes sent no Version message, most common first.
     failures: Vec<(&'a str, usize)>,
 }
@@ -300,7 +298,6 @@ impl<'a> Funnel<'a> {
         for node in nodes.values().filter(|node| node.connection_attempts > 0) {
             funnel.attempted += 1;
             funnel.connected += node.last_connected.is_some() as usize;
-            funnel.answered += node.protocol_version.is_some() as usize;
 
             if node.protocol_version.is_none() {
                 *failures.entry(no_version_reason(node)).or_default() += 1;
@@ -322,9 +319,6 @@ pub struct Census<'a> {
     records: Vec<CensusRecord<'a>>,
     unanswered: Vec<Unanswered<'a>>,
     funnel: Funnel<'a>,
-    /// Addresses that connected, and that sent a Version, since the crawl started. A snapshot's
-    /// funnel covers its window, so the caller sets these from the whole crawl.
-    since_start: (usize, usize),
     /// Whether gossip was turned away at the total cap. The caller sets it from the network.
     pub gossip_full: bool,
     /// True for a snapshot: the crawler that wrote it is still dialing these nodes.
@@ -347,13 +341,11 @@ impl<'a> Census<'a> {
             .collect();
         unanswered.sort_by_key(|record| (record.ip, record.port));
 
-        let funnel = Funnel::new(nodes);
         Self {
             zcash_tip,
             records,
             unanswered,
-            since_start: (funnel.connected, funnel.answered),
-            funnel,
+            funnel: Funnel::new(nodes),
             gossip_full: false,
             still_running: false,
         }
@@ -382,9 +374,6 @@ struct RunRecord<'a> {
     attempted: usize,
     connected: usize,
     sent_version: usize,
-    /// The two counts above since the crawl started. In a snapshot those cover its window.
-    connected_since_start: usize,
-    sent_version_since_start: usize,
     /// The latest `last_seen` of any node. Far behind `written_at` means the crawl went deaf.
     newest_version: Option<&'a str>,
     tip: Option<i32>,
@@ -412,8 +401,6 @@ impl Census<'_> {
             attempted: self.funnel.attempted,
             connected: self.funnel.connected,
             sent_version: self.records.len(),
-            connected_since_start: self.since_start.0,
-            sent_version_since_start: self.since_start.1,
             newest_version: self.records.iter().map(|r| r.last_seen.as_str()).max(),
             tip: self.zcash_tip,
             still_running: self.still_running,
@@ -507,10 +494,8 @@ pub fn write_snapshot(
 ) -> io::Result<PathBuf> {
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let (folder, tmp) = (dir.join(&stamp), dir.join(format!(".{stamp}.tmp")));
-    let whole = Funnel::new(nodes);
     let nodes = in_window(nodes, since, (now - since).to_std().unwrap_or_default());
     let mut census = Census::new(&nodes, zcash_tip);
-    census.since_start = (whole.connected, whole.answered);
     census.gossip_full = gossip_full;
     census.still_running = true;
     write_gossip(gossip, &tmp, since)?;
@@ -1070,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rolling_snapshot_counts_its_window_and_the_whole_crawl() {
+    fn a_rolling_snapshot_counts_its_window() {
         let since = Utc.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();
         let window = Duration::from_secs(9_000);
         let heard = |minutes: i64| KnownNode {
@@ -1111,7 +1096,6 @@ mod tests {
                 known: 5,
                 attempted: 4,
                 connected: 3,
-                answered: 2,
                 failures: vec![("closed before Version", 1), ("refused", 1)],
             }
         );
@@ -1127,8 +1111,6 @@ mod tests {
                 .unwrap();
         assert_eq!(run["connected"], 3);
         assert_eq!(run["sent_version"], 2);
-        assert_eq!(run["connected_since_start"], 4);
-        assert_eq!(run["sent_version_since_start"], 3);
         fs::remove_dir_all(&dir).unwrap();
     }
 
