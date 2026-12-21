@@ -250,15 +250,14 @@ pub fn is_public(addr: &SocketAddr) -> bool {
 pub fn due_politely(
     nodes: &HashMap<SocketAddr, KnownNode>,
     named_by: &HashMap<SocketAddr, usize>,
+    dials: &HashMap<SocketAddr, Instant>,
     order: Vec<(Retry, SocketAddr)>,
     now: Instant,
 ) -> Vec<SocketAddr> {
     let recent = |at: Instant| now.saturating_duration_since(at) < PORT_TRIAL;
     let mut tried: HashMap<_, usize> = HashMap::new();
-    for (addr, node) in nodes {
-        if node.last_attempt.is_some_and(recent) {
-            *tried.entry(addr.ip().to_canonical()).or_default() += 1;
-        }
+    for (addr, _) in dials.iter().filter(|(_, at)| recent(**at)) {
+        *tried.entry(addr.ip().to_canonical()).or_default() += 1;
     }
     let mut latest: HashMap<[u8; 16], Instant> = HashMap::new();
     let mut ports = HashMap::new();
@@ -266,7 +265,8 @@ pub fn due_politely(
         // A port that connects without a Version can be a node with full slots, or no node.
         let connects = node.last_connected.is_some_and(recent);
         let ip = addr.ip().to_canonical();
-        let dialed = node.last_attempt.is_some_and(recent);
+        let dialed = dials.get(addr).copied().is_some_and(recent);
+        let votes = named_by.get(addr).copied().unwrap_or(0);
         let default_port = addr.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT;
         let may_dial = dialed
             || tried
@@ -275,8 +275,8 @@ pub fn due_politely(
         let rank = (
             node.on_trial(now),
             may_dial,
-            default_port && !dialed,
-            named_by.get(addr).copied().unwrap_or(0),
+            default_port && !dialed && votes > 0,
+            votes,
             connects,
             default_port,
             Reverse(addr.port()),
@@ -303,8 +303,8 @@ pub fn due_politely(
             let rested = latest
                 .get(&host(addr))
                 .is_none_or(|at| now.saturating_duration_since(*at) >= RECONNECT_INTERVAL);
-            let (.., Reverse(port)) = ports[&addr.ip().to_canonical()];
-            rested && addr.port() == port && taken.insert(host(addr))
+            let (held, may_dial, .., Reverse(port)) = ports[&addr.ip().to_canonical()];
+            rested && (held || may_dial) && addr.port() == port && taken.insert(host(addr))
         })
         .collect()
 }
@@ -328,6 +328,9 @@ pub struct KnownNetwork {
     pub nodes: RwLock<HashMap<SocketAddr, KnownNode>>,
     pub connections: RwLock<HashSet<KnownConnection>>,
     pub gossip: RwLock<Gossip>,
+    /// The latest dial of each address inside `PORT_TRIAL`, kept apart from `nodes` so that a
+    /// forgotten address still counts toward its host's ports.
+    pub dials: RwLock<HashMap<SocketAddr, Instant>>,
     /// Entries in `gossip`, counted as they are added, so the total cap is one comparison.
     gossip_held: std::sync::atomic::AtomicUsize,
     /// When gossip was last turned away at the total cap, so the run record can say the
@@ -382,6 +385,7 @@ impl KnownNetwork {
     pub fn forget_unnamed(&self, now: Instant, window: Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = |at: Instant, within| now.saturating_duration_since(at) <= within;
+        self.dials.write().retain(|_, at| recent(*at, PORT_TRIAL));
         let mut gossip = self.gossip.write();
         gossip.retain(|_, known| {
             known.retain(|_, said| recent(said.named_at, window));
@@ -503,6 +507,12 @@ impl KnownNetwork {
 mod tests {
     use super::*;
 
+    /// The dials a crawl that made these nodes has on record.
+    fn dials(nodes: &HashMap<SocketAddr, KnownNode>) -> HashMap<SocketAddr, Instant> {
+        let dialed = |(addr, node): (&SocketAddr, &KnownNode)| Some((*addr, node.last_attempt?));
+        nodes.iter().filter_map(dialed).collect()
+    }
+
     #[test]
     fn an_ip_is_dialed_on_one_port_at_a_time_and_held_there_once_it_connects() {
         let start = Instant::now();
@@ -510,7 +520,7 @@ mod tests {
         let due = |nodes: &HashMap<SocketAddr, KnownNode>, named: &[(u16, usize)], now| {
             let order = nodes.keys().map(|a| (Retry::New, *a)).collect();
             let named = named.iter().map(|(port, n)| (at(*port), *n)).collect();
-            let due = due_politely(nodes, &named, order, now);
+            let due = due_politely(nodes, &named, &dials(nodes), order, now);
             due.iter().map(SocketAddr::port).collect::<Vec<_>>()
         };
         let mut nodes: HashMap<_, _> = [8233, 9000]
@@ -548,6 +558,15 @@ mod tests {
         }
         assert_eq!(due(&four, &[(4, 50), (2, 3)], rested), [2]);
         assert_eq!(due(&four, &[(4, 50), (2, 3)], start + PORT_TRIAL), [4]);
+
+        // A tried port still counts once its address is forgotten.
+        let on_record = dials(&four);
+        four.retain(|addr, _| *addr == at(4));
+        let named = HashMap::from([(at(4), 50)]);
+        let order = vec![(Retry::New, at(4))];
+        let due_at = |now| due_politely(&four, &named, &on_record, order.clone(), now);
+        assert!(due_at(rested).is_empty());
+        assert_eq!(due_at(start + PORT_TRIAL), [at(4)]);
 
         // A connect holds the port, whatever peers say next, also under the mapped form of the IP.
         nodes.get_mut(&at(9000)).unwrap().tcp_connected(start);
@@ -589,8 +608,15 @@ mod tests {
             ),
             (sibling, KnownNode::default()),
         ]);
-        let due =
-            |nodes: &_| due_politely(nodes, &HashMap::new(), vec![(Retry::New, sibling)], now);
+        let due = |nodes: &_| {
+            due_politely(
+                nodes,
+                &HashMap::new(),
+                &dials(nodes),
+                vec![(Retry::New, sibling)],
+                now,
+            )
+        };
         assert!(due(&nodes).is_empty());
         nodes.get_mut(&ended).unwrap().last_disconnected = ago(300);
         assert_eq!(due(&nodes), [sibling]);
@@ -707,7 +733,7 @@ mod tests {
         let all = |nodes: &HashMap<SocketAddr, KnownNode>| {
             let mut order: Vec<_> = nodes.keys().map(|a| (Retry::New, *a)).collect();
             order.sort_by_key(|(_, a)| *a);
-            due_politely(nodes, &HashMap::new(), order, now)
+            due_politely(nodes, &HashMap::new(), &dials(nodes), order, now)
         };
 
         // Two ports of one host, and two addresses of one IPv6 /64: one dial each.

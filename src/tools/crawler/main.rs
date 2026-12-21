@@ -340,6 +340,7 @@ async fn main() {
             let due = network::due_politely(
                 &crawler.known_network.nodes(),
                 &crawler.known_network.named_by(),
+                &crawler.known_network.dials.read(),
                 due,
                 now,
             );
