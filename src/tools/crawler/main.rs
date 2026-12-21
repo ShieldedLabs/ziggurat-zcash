@@ -30,7 +30,7 @@ use ziggurat_zcash::wait_until;
 use crate::{
     census::{write_gossip, Census},
     metrics::{NetworkMetrics, ZCASH_P2P_DEFAULT_MAINNET_PORT},
-    network::{ConnectionState, KnownNode},
+    network::{ConnectionState, KnownNode, RECONNECT_INTERVAL},
     protocol::{
         Crawler, MAIN_LOOP_INTERVAL_SECS, MAX_WAIT_FOR_ADDR_SECS, NUM_CONN_ATTEMPTS_PERIODIC,
     },
@@ -90,10 +90,11 @@ struct Args {
     #[clap(long, value_parser)]
     duration_secs: Option<u64>,
 
-    /// For a crawl that keeps running. Every this many seconds,
-    /// write the census of the nodes heard inside the window to its own folder,
-    /// <export-dir>/<UTC>/, with a complete run record. The first one is written once the
-    /// crawl has heard steadily for a whole window. Needs --export-dir.
+    /// For a crawl that keeps running. Every this many seconds, write the census of the nodes
+    /// heard inside the window to its own folder, <export-dir>/<UTC>/, with a complete run
+    /// record. The first one is written once the crawl has heard steadily for a whole window.
+    /// Such a crawl waits five minutes before its first dial, so a restart keeps to one
+    /// contact per host per five minutes. Needs --export-dir.
     #[clap(long, value_parser, requires = "export_dir")]
     snapshot_secs: Option<u64>,
 
@@ -217,10 +218,14 @@ mod ended_tests {
 
 #[tokio::main]
 async fn main() {
-    let run_start = Utc::now();
-    let run_start_instant = tokio::time::Instant::now();
     start_logger(LevelFilter::INFO);
     let args = Args::parse();
+    if args.snapshot_secs.is_some() {
+        info!("waiting {RECONNECT_INTERVAL:?} before the first dial, in case this is a restart");
+        sleep(RECONNECT_INTERVAL).await;
+    }
+    let run_start = Utc::now();
+    let run_start_instant = tokio::time::Instant::now();
     let seed_addrs = parse_addrs(args.seed_addrs, args.node_listening_port);
     let crawl_interval = Duration::from_secs(args.crawl_interval);
     let export_dir = args.export_dir;
@@ -315,7 +320,7 @@ async fn main() {
                 if let Some(node) = crawler.known_network.nodes.write().get_mut(&addr) {
                     node.state = ConnectionState::Disconnected;
                     node.last_disconnected = Some(Instant::now());
-                    if node.protocol_version.is_none() {
+                    if !node.answered_dial {
                         node.last_failure = Some("no Version within 3 min".into());
                     }
                 }
@@ -332,8 +337,12 @@ async fn main() {
             due.shuffle(&mut rand::thread_rng());
             due.sort_by_key(|(retry, _)| *retry);
 
-            // One contact per host per five minutes.
-            let due = network::due_politely(&crawler.known_network.nodes(), due, now);
+            let due = network::due_politely(
+                &crawler.known_network.nodes(),
+                &crawler.known_network.named_by(),
+                due,
+                now,
+            );
             for addr in due.into_iter().take(NUM_CONN_ATTEMPTS_PERIODIC) {
                 if crawler.should_connect(addr) {
                     let crawler_clone = crawler.clone();
@@ -346,6 +355,10 @@ async fn main() {
             }
 
             sleep(crawl_interval).await;
+            if snapshot_every.is_some() {
+                let window = window.to_std().unwrap_or_default();
+                crawler.known_network.forget_unnamed(Instant::now(), window);
+            }
 
             if let Some(dir) = &loop_export_dir {
                 let nodes = crawler.known_network.nodes();
@@ -387,10 +400,10 @@ async fn main() {
             let start_time = Instant::now();
 
             if crawler.known_network.num_connections() > 0 {
-                crawler.known_network.remove_old_connections();
-
-                // Update graph, then create a summary and log it to a file.
+                // Update graph, then create a summary and log it to a file. The graph drops an
+                // old connection when it sees it, so the list lets go of it afterwards.
                 network_metrics.update_graph(&crawler);
+                crawler.known_network.remove_old_connections();
                 let new_summary = network_metrics.request_summary(&crawler);
 
                 // Aquire lock and replace old summary snapshot with the newly generated one.

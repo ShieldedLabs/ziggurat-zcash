@@ -80,6 +80,11 @@ impl fmt::Display for Implementation {
     }
 }
 
+/// A peer's text made safe to print: on one line, and short. It can say anything.
+fn printable(text: &str) -> String {
+    text.chars().take(80).flat_map(char::escape_debug).collect()
+}
+
 /// Splits a user agent such as "/Zebra:4.1.0/" into its implementation and version.
 /// An unknown implementation keeps the full user agent as its version.
 fn implementation(user_agent: &str) -> (Implementation, &str) {
@@ -471,8 +476,9 @@ pub fn snapshot_due(
 
 /// When the crawl last began to hear Versions without a break. `last` and `newest` are the
 /// newest Version time at the loop before and at this one, and before the first Version `last`
-/// is empty. A silence longer than `gap` between them means the machine slept or the network dropped, so the count starts again at `newest`,
-/// and the next snapshot waits a whole window from there.
+/// is empty. A silence longer than `gap` between them means the machine slept or the network
+/// dropped, so the count starts again at `newest`, and the next snapshot waits a whole window
+/// from there.
 pub fn heard_steadily_since(
     steady: DateTime<Utc>,
     last: Option<DateTime<Utc>>,
@@ -576,7 +582,11 @@ impl fmt::Display for Census<'_> {
         )?;
         writeln!(f, "Behind NU8: {}", num_zcash - num_nu8)?;
         for ((user_agent, protocol), count) in &behind {
-            writeln!(f, "  {user_agent} at protocol {protocol}: {count}")?;
+            writeln!(
+                f,
+                "  {} at protocol {protocol}: {count}",
+                printable(user_agent)
+            )?;
         }
 
         for (implementation, (versions, impl_nu8)) in &implementations {
@@ -589,7 +599,7 @@ impl fmt::Display for Census<'_> {
             let mut versions: Vec<_> = versions.iter().collect();
             versions.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             for (version, count) in versions {
-                writeln!(f, "  {version}: {count}")?;
+                writeln!(f, "  {}: {count}", printable(version))?;
             }
         }
 
@@ -660,6 +670,23 @@ mod tests {
             every
         ));
     }
+
+    #[test]
+    fn a_user_agent_cannot_forge_a_line_of_the_summary() {
+        let forged = KnownNode {
+            protocol_version: Some(ProtocolVersion(170_190)),
+            ..node("/x/\nReady for NU8: 999 of 999", 3_500_000)
+        };
+        let nodes = HashMap::from([("192.0.2.1:8233".parse().unwrap(), forged)]);
+        let summary = Census::new(&nodes, TIP).to_string();
+        let ready: Vec<_> = summary.lines().filter(|l| l.starts_with("Ready")).collect();
+        assert_eq!(
+            ready,
+            ["Ready for NU8 (protocol 170210 or higher): 0 of 1 (0.0%)"]
+        );
+        assert_eq!(printable(&"a".repeat(500)).len(), 80);
+    }
+
     use crate::network::{GossipedAddr, Reading};
 
     const TIP: Option<i32> = Some(3_500_000);
@@ -1025,6 +1052,7 @@ mod tests {
                 GossipedAddr {
                     services: 1,
                     last_seen: 1_795_600_000,
+                    named_at: Instant::now(),
                 },
             )]),
         )]);
@@ -1040,6 +1068,7 @@ mod tests {
         );
         fs::remove_dir_all(&dir).unwrap();
     }
+
     #[test]
     fn a_rolling_snapshot_counts_its_window_and_the_whole_crawl() {
         let since = Utc.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();

@@ -18,12 +18,14 @@ use ziggurat_zcash::{
 };
 
 use super::network::KnownNetwork;
-use crate::network::ConnectionState;
+use crate::network::{is_public, ConnectionState};
 
 pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
 pub const MAIN_LOOP_INTERVAL_SECS: u64 = 20;
 pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
+/// The protocol's limit on the addresses in one Addr message.
+const MAX_ADDRS_PER_MESSAGE: usize = 1_000;
 
 /// Represents the crawler together with network metrics it has collected.
 #[derive(Clone)]
@@ -61,8 +63,6 @@ impl Crawler {
 
     /// Attempts to connect the crawler to the given address.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<()> {
-        trace!(parent: self.node().span(), "attempting to connect to {}", addr);
-
         let timestamp = Instant::now();
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
             known_node.dial_started(timestamp);
@@ -101,7 +101,7 @@ impl Crawler {
 
     /// Checks to see if crawler should connect to the given address.
     pub fn should_connect(&self, addr: SocketAddr) -> bool {
-        if self.known_network.nodes().get(&addr).is_some() {
+        if self.known_network.nodes.read().contains_key(&addr) {
             // Ensure that crawler is not exceeding the MAX_CONCURRENT_CONNECTIONS.
             if self.node().num_connected() + self.node().num_connecting()
                 >= MAX_CONCURRENT_CONNECTIONS.into()
@@ -159,13 +159,18 @@ impl Reading for Crawler {
                 let len = addr.addrs.len();
                 info!(parent: self.node().span(), "got {} address(es) from {}", len, source);
 
-                let mut listening_addrs = Vec::with_capacity(len);
-                for addr in &addr.addrs {
-                    listening_addrs.push(addr.addr);
+                // An honest node keeps to the limit. One that breaks it adds nothing.
+                if len <= MAX_ADDRS_PER_MESSAGE {
+                    let public: Vec<_> = addr
+                        .iter()
+                        .filter(|addr| is_public(&addr.addr))
+                        .cloned()
+                        .collect();
+                    let listening_addrs: Vec<_> = public.iter().map(|addr| addr.addr).collect();
+                    // Gossip first: an address nobody names is forgotten.
+                    self.known_network.add_gossip(source, &public);
+                    self.known_network.add_addrs(source, &listening_addrs);
                 }
-
-                self.known_network.add_addrs(source, &listening_addrs);
-                self.known_network.add_gossip(source, &addr.addrs);
 
                 // Disconnect after getting more than 1 addresses or if the received address is
                 // not the same as the source address.
@@ -245,7 +250,7 @@ impl Disconnect for Crawler {
     /// Records peers that close the connection before they send their Version message.
     async fn handle_disconnect(&self, addr: SocketAddr) {
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            if known_node.protocol_version.is_none() {
+            if !known_node.answered_dial {
                 known_node.last_failure = Some("closed before Version".into());
             }
             known_node.state = ConnectionState::Disconnected;
@@ -278,6 +283,17 @@ mod tests {
             .await;
         let addr = Addr::new(vec![NetworkAddr::new(other)]);
         let _ = crawler.process_message(source, Message::Addr(addr)).await;
+        // A message over the limit, and a private address, add nothing.
+        let many = (1..=MAX_ADDRS_PER_MESSAGE as u32 + 1)
+            .map(|n| NetworkAddr::new((std::net::Ipv4Addr::from(0x0800_0000 + n), 8233).into()))
+            .collect();
+        let private = vec![NetworkAddr::new(([10, 0, 0, 1], 8233).into())];
+        for addrs in [many, private] {
+            let _ = crawler
+                .process_message(source, Message::Addr(Addr::new(addrs)))
+                .await;
+        }
+        assert_eq!(crawler.known_network.num_nodes(), 2);
 
         let node = crawler.known_network.nodes()[&source].clone();
         assert_eq!(node.versions, 1);
