@@ -18,12 +18,19 @@ use ziggurat_zcash::{
 };
 
 use super::network::KnownNetwork;
-use crate::network::ConnectionState;
+use crate::network::{is_public, ConnectionState};
 
 pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
 pub const MAIN_LOOP_INTERVAL_SECS: u64 = 20;
 pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
+/// The longest message read, in bytes. A full Addr message is 30 KB, and no other message the
+/// crawler uses is longer.
+const MAX_MESSAGE_LEN: usize = 64 * 1024;
+/// The characters kept of a node's user agent, which the node can make as long as a message.
+const MAX_USER_AGENT_CHARS: usize = 256;
+/// The protocol's limit on the addresses in one Addr message.
+const MAX_ADDRS_PER_MESSAGE: usize = 1_000;
 
 /// Represents the crawler together with network metrics it has collected.
 #[derive(Clone)]
@@ -61,12 +68,12 @@ impl Crawler {
 
     /// Attempts to connect the crawler to the given address.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<()> {
-        trace!(parent: self.node().span(), "attempting to connect to {}", addr);
-
         let timestamp = Instant::now();
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            known_node.dial_started();
+            known_node.dial_started(timestamp);
         }
+        // A line per dial, so a run at debug level can be checked against the five-minute rule.
+        debug!(parent: self.node().span(), "dial {}", addr);
 
         let result = self.node.connect(addr).await;
 
@@ -84,6 +91,8 @@ impl Crawler {
                 }
                 Err(e) => {
                     trace!(parent: self.node().span(), "failed to connect to {}", addr);
+                    // The host rests from here, since a dial can take over a minute to fail.
+                    known_node.last_disconnected = Some(Instant::now());
                     known_node.connection_failures =
                         known_node.connection_failures.saturating_add(1);
                     known_node.last_failure = Some(match e.kind() {
@@ -99,7 +108,7 @@ impl Crawler {
 
     /// Checks to see if crawler should connect to the given address.
     pub fn should_connect(&self, addr: SocketAddr) -> bool {
-        if self.known_network.nodes().get(&addr).is_some() {
+        if self.known_network.nodes.read().contains_key(&addr) {
             // Ensure that crawler is not exceeding the MAX_CONCURRENT_CONNECTIONS.
             if self.node().num_connected() + self.node().num_connecting()
                 >= MAX_CONCURRENT_CONNECTIONS.into()
@@ -144,11 +153,14 @@ impl Handshake for Crawler {
 
 #[async_trait::async_trait]
 impl Reading for Crawler {
+    // Bounds what one peer can have waiting.
+    const MESSAGE_QUEUE_DEPTH: usize = 16;
+
     type Message = Message;
     type Codec = MessageCodec;
 
     fn codec(&self, _addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        Default::default()
+        MessageCodec::with_max_message_len(MAX_MESSAGE_LEN)
     }
 
     async fn process_message(&self, source: SocketAddr, message: Self::Message) -> io::Result<()> {
@@ -157,13 +169,17 @@ impl Reading for Crawler {
                 let len = addr.addrs.len();
                 info!(parent: self.node().span(), "got {} address(es) from {}", len, source);
 
-                let mut listening_addrs = Vec::with_capacity(len);
-                for addr in &addr.addrs {
-                    listening_addrs.push(addr.addr);
+                // An honest node keeps to the limit. One that breaks it adds nothing.
+                if len <= MAX_ADDRS_PER_MESSAGE {
+                    let public: Vec<_> = addr
+                        .iter()
+                        .filter(|addr| is_public(&addr.addr))
+                        .cloned()
+                        .collect();
+                    // Gossip first: an address nobody names is forgotten.
+                    let kept = self.known_network.add_gossip(source, &public);
+                    self.known_network.add_addrs(source, &kept);
                 }
-
-                self.known_network.add_addrs(source, &listening_addrs);
-                self.known_network.add_gossip(source, &addr.addrs);
 
                 // Disconnect after getting more than 1 addresses or if the received address is
                 // not the same as the source address.
@@ -193,9 +209,14 @@ impl Reading for Crawler {
             Message::Version(ver) => {
                 // Update source node with information from version.
                 if let Some(known_node) = self.known_network.nodes.write().get_mut(&source) {
-                    known_node.saw_version(ver.timestamp, OffsetDateTime::now_utc());
+                    known_node.saw_version(
+                        ver.timestamp,
+                        OffsetDateTime::now_utc(),
+                        ver.start_height,
+                    );
                     known_node.protocol_version = Some(ver.version);
-                    known_node.user_agent = Some(ver.user_agent);
+                    let user_agent = ver.user_agent.0.chars().take(MAX_USER_AGENT_CHARS);
+                    known_node.user_agent = Some(VarStr(user_agent.collect()));
                     known_node.services = Some(ver.services);
                     known_node.start_height = Some(ver.start_height);
                     known_node.relay = Some(ver.relay);
@@ -239,7 +260,7 @@ impl Disconnect for Crawler {
     /// Records peers that close the connection before they send their Version message.
     async fn handle_disconnect(&self, addr: SocketAddr) {
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            if known_node.protocol_version.is_none() {
+            if !known_node.answered_dial() {
                 known_node.last_failure = Some("closed before Version".into());
             }
             known_node.state = ConnectionState::Disconnected;
@@ -252,7 +273,38 @@ impl Disconnect for Crawler {
 mod tests {
     use ziggurat_zcash::protocol::payload::addr::NetworkAddr;
 
+    use tokio_util::codec::{Decoder, Encoder};
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_full_addr_message_is_read_and_a_longer_one_is_refused() {
+        let crawler = Crawler::new("/test/".into()).await;
+        let addr: SocketAddr = ([192, 0, 2, 1], 8233).into();
+        let read = |addrs: usize| {
+            let message = Message::Addr(Addr::new(vec![NetworkAddr::new(addr); addrs]));
+            let mut bytes = bytes::BytesMut::new();
+            MessageCodec::default().encode(message, &mut bytes).unwrap();
+            Reading::codec(&crawler, addr, ConnectionSide::Initiator).decode(&mut bytes)
+        };
+        assert!(read(MAX_ADDRS_PER_MESSAGE).unwrap().is_some());
+        assert!(read(3 * MAX_ADDRS_PER_MESSAGE).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_rests_its_host_from_when_it_ended() {
+        // A port that was free a moment ago, so the dial is refused.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let crawler = Crawler::new("/test/".into()).await;
+        let nodes = &crawler.known_network.nodes;
+        nodes.write().insert(addr, Default::default());
+        assert!(crawler.connect(addr).await.is_err());
+        let node = nodes.read()[&addr].clone();
+        assert!(node.last_disconnected > node.last_attempt);
+    }
 
     #[tokio::test]
     async fn version_and_addr_messages_reach_the_export() {
@@ -266,15 +318,28 @@ mod tests {
             .insert(source, Default::default());
 
         // The reply fails, because the connection is absent.
-        let version = Version::new(source, other);
+        let mut version = Version::new(source, other);
+        version.user_agent = VarStr("é".repeat(60_000));
         let _ = crawler
             .process_message(source, Message::Version(version))
             .await;
         let addr = Addr::new(vec![NetworkAddr::new(other)]);
         let _ = crawler.process_message(source, Message::Addr(addr)).await;
+        // A message over the limit, and a private address, add nothing.
+        let many = (1..=MAX_ADDRS_PER_MESSAGE as u32 + 1)
+            .map(|n| NetworkAddr::new((std::net::Ipv4Addr::from(0x0800_0000 + n), 8233).into()))
+            .collect();
+        let private = vec![NetworkAddr::new(([10, 0, 0, 1], 8233).into())];
+        for addrs in [many, private] {
+            let _ = crawler
+                .process_message(source, Message::Addr(Addr::new(addrs)))
+                .await;
+        }
+        assert_eq!(crawler.known_network.num_nodes(), 2);
 
         let node = crawler.known_network.nodes()[&source].clone();
         assert_eq!(node.versions, 1);
+        assert_eq!(node.user_agent.unwrap().0.len(), 2 * MAX_USER_AGENT_CHARS);
         assert!(node.clock_offset_s.unwrap().abs() <= 1);
         assert!(crawler.known_network.gossip.read()[&source].contains_key(&other));
     }

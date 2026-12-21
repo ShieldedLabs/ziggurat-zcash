@@ -25,7 +25,10 @@ use tracing::*;
 
 use crate::{
     protocol::{
-        message::{constants::MAX_MESSAGE_LEN, Message, MessageHeader},
+        message::{
+            constants::{MAGIC, MAX_MESSAGE_LEN},
+            Message, MessageHeader,
+        },
         payload::{codec::Codec, Nonce, Version},
     },
     tools::message_filter::{Filter, MessageFilter},
@@ -480,13 +483,20 @@ pub struct MessageCodec {
 
 impl Default for MessageCodec {
     fn default() -> Self {
+        Self::with_max_message_len(MAX_MESSAGE_LEN)
+    }
+}
+
+impl MessageCodec {
+    /// A codec that refuses a message longer than `len` bytes before it reads the body.
+    pub fn with_max_message_len(len: usize) -> Self {
         Self {
             codec: LengthDelimitedCodec::builder()
                 .length_adjustment(24)
                 .length_field_offset(16)
                 .little_endian()
                 .num_skip(0)
-                .max_frame_length(MAX_MESSAGE_LEN)
+                .max_frame_length(len)
                 .new_codec(),
         }
     }
@@ -504,6 +514,9 @@ impl Decoder for MessageCodec {
         };
 
         let header = MessageHeader::decode(&mut bytes)?;
+        if header.magic != MAGIC {
+            return Err(Error::new(ErrorKind::InvalidData, "wrong network magic"));
+        }
         let message = Message::decode(header.command, &mut bytes)?;
 
         Ok(Some(message))
@@ -725,5 +738,24 @@ impl Handshake for InnerNode {
 impl Disconnect for InnerNode {
     async fn handle_disconnect(&self, addr: SocketAddr) {
         self.handshake_infos.lock().remove(&addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_from_another_network_is_refused() {
+        let mut ours = BytesMut::new();
+        MessageCodec::default()
+            .encode(Message::Verack, &mut ours)
+            .unwrap();
+        let mut theirs = ours.clone();
+        theirs[0] ^= 1;
+
+        let decoded = MessageCodec::default().decode(&mut ours).unwrap();
+        assert_matches!(decoded, Some(Message::Verack));
+        assert!(MessageCodec::default().decode(&mut theirs).is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! Per-node census export (NDJSON.gz) and the NU7 readiness summary.
+//! Per-node census export (NDJSON.gz) and the NU8 readiness summary.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,7 +13,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use flate2::{write::GzEncoder, Compression};
 use serde::Serialize;
 
-use ziggurat_zcash::protocol::message::constants::NU7_PROTOCOL_VERSION;
+use ziggurat_zcash::protocol::message::constants::NU8_PROTOCOL_VERSION;
 
 use crate::network::{Gossip, KnownNode};
 
@@ -80,6 +80,11 @@ impl fmt::Display for Implementation {
     }
 }
 
+/// A peer's text made safe to print: on one line, and short. It can say anything.
+fn printable(text: &str) -> String {
+    text.chars().take(80).flat_map(char::escape_debug).collect()
+}
+
 /// Splits a user agent such as "/Zebra:4.1.0/" into its implementation and version.
 /// An unknown implementation keeps the full user agent as its version.
 fn implementation(user_agent: &str) -> (Implementation, &str) {
@@ -137,6 +142,16 @@ pub struct CensusRecord<'a> {
     clock_offset_s: Option<i64>,
     attempts: u32,
     versions: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    readings: Vec<ReadingLine>,
+}
+
+/// One Version message of the node, inside a census line.
+#[derive(Debug, Serialize)]
+struct ReadingLine {
+    at: String,
+    height: i32,
+    clock_offset_s: i64,
 }
 
 impl<'a> CensusRecord<'a> {
@@ -161,6 +176,15 @@ impl<'a> CensusRecord<'a> {
             attempts: node.connection_attempts,
             // A node can send Version twice on one connection.
             versions: node.versions.min(node.connection_attempts),
+            readings: node
+                .readings
+                .iter()
+                .map(|r| ReadingLine {
+                    at: rfc3339(r.at),
+                    height: r.height,
+                    clock_offset_s: r.clock_offset_s,
+                })
+                .collect(),
         })
     }
 }
@@ -297,6 +321,8 @@ pub struct Census<'a> {
     funnel: Funnel<'a>,
     /// Whether gossip was turned away at the total cap. The caller sets it from the network.
     pub gossip_full: bool,
+    /// True for a snapshot: the crawler that wrote it is still dialing these nodes.
+    pub still_running: bool,
 }
 
 impl<'a> Census<'a> {
@@ -321,6 +347,7 @@ impl<'a> Census<'a> {
             unanswered,
             funnel: Funnel::new(nodes),
             gossip_full: false,
+            still_running: false,
         }
     }
 
@@ -350,6 +377,10 @@ struct RunRecord<'a> {
     /// The latest `last_seen` of any node. Far behind `written_at` means the crawl went deaf.
     newest_version: Option<&'a str>,
     tip: Option<i32>,
+    /// Written, as true, only in a snapshot: the crawler is still dialing these nodes every
+    /// five minutes, so nothing else may contact them on the strength of this record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    still_running: bool,
 }
 
 impl Census<'_> {
@@ -372,6 +403,7 @@ impl Census<'_> {
             sent_version: self.records.len(),
             newest_version: self.records.iter().map(|r| r.last_seen.as_str()).max(),
             tip: self.zcash_tip,
+            still_running: self.still_running,
         };
         write_lines(dir, "run", run_start, &[record])
     }
@@ -392,6 +424,86 @@ impl Census<'_> {
     }
 }
 
+/// Every address as the last `window`, from `since` on, shows it. A node whose last Version is
+/// older counts as unanswered, and a connect older than the window is left out.
+pub fn in_window(
+    nodes: &HashMap<SocketAddr, KnownNode>,
+    since: DateTime<Utc>,
+    window: std::time::Duration,
+) -> HashMap<SocketAddr, KnownNode> {
+    let now = std::time::Instant::now();
+    nodes
+        .iter()
+        .map(|(addr, node)| {
+            let mut node = node.clone();
+            node.readings.retain(|reading| reading.at >= since);
+            if node.last_seen.is_some_and(|at| at < since) {
+                node.protocol_version = None;
+                node.start_height = None; // so it has no say in the tip
+            }
+            node.last_connected = node
+                .last_connected
+                .filter(|at| now.saturating_duration_since(*at) <= window);
+            (*addr, node)
+        })
+        .collect()
+}
+
+/// Whether a crawl that keeps running should write a snapshot now: `every` has passed since the
+/// last one, and the crawl has heard steadily for a whole `window`. One that has heard for
+/// less holds only part of the network, and a census of that part would pass for the whole.
+pub fn snapshot_due(
+    run_age: chrono::Duration,
+    window: chrono::Duration,
+    since_last: std::time::Duration,
+    every: std::time::Duration,
+) -> bool {
+    since_last >= every && run_age >= window
+}
+
+/// When the crawl last began to hear Versions without a break. `last` and `newest` are the
+/// newest Version time at the loop before and at this one, and before the first Version `last`
+/// is empty. A silence longer than `gap` between them means the machine slept or the network
+/// dropped, so the count starts again at `newest`, and the next snapshot waits a whole window
+/// from there.
+pub fn heard_steadily_since(
+    steady: DateTime<Utc>,
+    last: Option<DateTime<Utc>>,
+    newest: Option<DateTime<Utc>>,
+    gap: chrono::Duration,
+) -> DateTime<Utc> {
+    match newest {
+        // Before the first Version the silence runs from `steady`, the crawl's start.
+        Some(newest) if newest - last.unwrap_or(steady) > gap => newest,
+        _ => steady,
+    }
+}
+
+/// Writes one snapshot of a crawl that keeps running: the census of the nodes heard since
+/// `since`, with its unanswered, gossip and run files, in `dir/<UTC of now>/`. The folder
+/// appears whole or stays absent, so a reader can take any folder it finds. The run record is
+/// complete and starts at `since`, since the snapshot is a census of that window.
+pub fn write_snapshot(
+    nodes: &HashMap<SocketAddr, KnownNode>,
+    gossip: &Gossip,
+    gossip_full: bool,
+    zcash_tip: Option<i32>,
+    dir: &Path,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> io::Result<PathBuf> {
+    let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let (folder, tmp) = (dir.join(&stamp), dir.join(format!(".{stamp}.tmp")));
+    let nodes = in_window(nodes, since, (now - since).to_std().unwrap_or_default());
+    let mut census = Census::new(&nodes, zcash_tip);
+    census.gossip_full = gossip_full;
+    census.still_running = true;
+    write_gossip(gossip, &tmp, since)?;
+    census.export(&tmp, since, now, true)?;
+    fs::rename(&tmp, &folder)?;
+    Ok(folder)
+}
+
 /// The census summary. It excludes Flux nodes.
 impl fmt::Display for Census<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -403,19 +515,25 @@ impl fmt::Display for Census<'_> {
             }
         }
 
-        // Implementation -> (version -> node count, NU7 node count).
+        // Implementation -> (version -> node count, NU8 node count).
         let mut implementations: BTreeMap<Implementation, (HashMap<&str, usize>, usize)> =
             BTreeMap::new();
         let mut num_zcash = 0;
-        let mut num_nu7 = 0;
+        let mut num_nu8 = 0;
+        let mut behind: BTreeMap<(&str, u32), usize> = BTreeMap::new();
         for record in self.records.iter().filter(|r| r.chain == Chain::Zcash) {
             let (implementation, version) = implementation(record.user_agent);
-            let nu7 = record.protocol_version >= NU7_PROTOCOL_VERSION;
-            let (versions, impl_nu7) = implementations.entry(implementation).or_default();
+            let nu8 = record.protocol_version >= NU8_PROTOCOL_VERSION;
+            let (versions, impl_nu8) = implementations.entry(implementation).or_default();
             *versions.entry(version).or_default() += 1;
-            *impl_nu7 += nu7 as usize;
+            *impl_nu8 += nu8 as usize;
             num_zcash += 1;
-            num_nu7 += nu7 as usize;
+            num_nu8 += nu8 as usize;
+            if !nu8 {
+                *behind
+                    .entry((record.user_agent, record.protocol_version))
+                    .or_default() += 1;
+            }
         }
 
         writeln!(
@@ -444,21 +562,29 @@ impl fmt::Display for Census<'_> {
         )?;
         writeln!(
             f,
-            "Advertising protocol {NU7_PROTOCOL_VERSION} or higher: {num_nu7} of {num_zcash} ({:.1}%)",
-            percent(num_nu7, num_zcash)
+            "Ready for NU8 (protocol {NU8_PROTOCOL_VERSION} or higher): {num_nu8} of {num_zcash} ({:.1}%)",
+            percent(num_nu8, num_zcash)
         )?;
+        writeln!(f, "Behind NU8: {}", num_zcash - num_nu8)?;
+        for ((user_agent, protocol), count) in &behind {
+            writeln!(
+                f,
+                "  {} at protocol {protocol}: {count}",
+                printable(user_agent)
+            )?;
+        }
 
-        for (implementation, (versions, impl_nu7)) in &implementations {
+        for (implementation, (versions, impl_nu8)) in &implementations {
             let total: usize = versions.values().sum();
             writeln!(
                 f,
-                "{implementation}: {total} ({impl_nu7} at {NU7_PROTOCOL_VERSION}+)"
+                "{implementation}: {total} ({impl_nu8} at {NU8_PROTOCOL_VERSION}+)"
             )?;
 
             let mut versions: Vec<_> = versions.iter().collect();
             versions.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             for (version, count) in versions {
-                writeln!(f, "  {version}: {count}")?;
+                writeln!(f, "  {}: {count}", printable(version))?;
             }
         }
 
@@ -474,7 +600,79 @@ mod tests {
     use ziggurat_zcash::protocol::payload::{ProtocolVersion, VarStr};
 
     use super::*;
-    use crate::network::GossipedAddr;
+
+    #[test]
+    fn a_gap_in_what_the_crawl_hears_restarts_its_warm_up() {
+        let at = |h, m| Utc.with_ymd_and_hms(2026, 12, 2, h, m, 0).unwrap();
+        let gap = chrono::Duration::minutes(10);
+        // Versions keep arriving: the crawl has heard steadily since its start
+        assert_eq!(
+            heard_steadily_since(at(0, 0), Some(at(1, 0)), Some(at(1, 9)), gap),
+            at(0, 0)
+        );
+        // The machine slept, or the link dropped: the first Version after the silence starts the count again
+        assert_eq!(
+            heard_steadily_since(at(0, 0), Some(at(1, 0)), Some(at(1, 11)), gap),
+            at(1, 11)
+        );
+        // A first Version that comes late is a silence too, measured from the start
+        assert_eq!(
+            heard_steadily_since(at(0, 0), None, Some(at(0, 30)), gap),
+            at(0, 30)
+        );
+        assert_eq!(
+            heard_steadily_since(at(0, 0), None, Some(at(0, 9)), gap),
+            at(0, 0)
+        );
+        assert_eq!(heard_steadily_since(at(0, 0), None, None, gap), at(0, 0));
+        assert_eq!(
+            heard_steadily_since(at(0, 0), Some(at(1, 0)), None, gap),
+            at(0, 0)
+        );
+    }
+
+    #[test]
+    fn a_snapshot_waits_for_its_interval_and_for_a_crawl_as_old_as_its_window() {
+        let (every, window) = (Duration::from_secs(1800), chrono::Duration::seconds(9000));
+        let age = chrono::Duration::seconds;
+        assert!(snapshot_due(
+            age(9000),
+            window,
+            Duration::from_secs(1800),
+            every
+        ));
+        // A younger crawl has heard only part of the network, and its snapshot would pass for the whole.
+        assert!(!snapshot_due(
+            age(8999),
+            window,
+            Duration::from_secs(1800),
+            every
+        ));
+        assert!(!snapshot_due(
+            age(9000),
+            window,
+            Duration::from_secs(1799),
+            every
+        ));
+    }
+
+    #[test]
+    fn a_user_agent_cannot_forge_a_line_of_the_summary() {
+        let forged = KnownNode {
+            protocol_version: Some(ProtocolVersion(170_190)),
+            ..node("/x/\nReady for NU8: 999 of 999", 3_500_000)
+        };
+        let nodes = HashMap::from([("192.0.2.1:8233".parse().unwrap(), forged)]);
+        let summary = Census::new(&nodes, TIP).to_string();
+        let ready: Vec<_> = summary.lines().filter(|l| l.starts_with("Ready")).collect();
+        assert_eq!(
+            ready,
+            ["Ready for NU8 (protocol 170210 or higher): 0 of 1 (0.0%)"]
+        );
+        assert_eq!(printable(&"a".repeat(500)).len(), 80);
+    }
+
+    use crate::network::{GossipedAddr, Reading};
 
     const TIP: Option<i32> = Some(3_500_000);
 
@@ -486,7 +684,7 @@ mod tests {
             clock_offset_s: Some(-300),
             last_connected: Some(Instant::now()),
             handshake_time: Some(Duration::from_millis(42)),
-            protocol_version: Some(ProtocolVersion(NU7_PROTOCOL_VERSION)),
+            protocol_version: Some(ProtocolVersion(NU8_PROTOCOL_VERSION)),
             user_agent: Some(VarStr(user_agent.into())),
             start_height: Some(start_height),
             services: Some(1),
@@ -554,7 +752,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
             concat!(
-                r#"{"ip":"192.0.2.1","port":8233,"protocol_version":170190,"#,
+                r#"{"ip":"192.0.2.1","port":8233,"protocol_version":170210,"#,
                 r#""user_agent":"/Zebra:4.1.0/","services":1,"start_height":3500000,"#,
                 r#""relay":true,"first_seen":"2026-10-12T14:00:00Z","#,
                 r#""last_seen":"2026-10-12T14:05:00Z","handshake_ms":42,"chain":"zcash","#,
@@ -580,7 +778,10 @@ mod tests {
             ),
             (
                 "192.0.2.2:8233".parse().unwrap(),
-                node("/Zakura:1.3.1/", 3_500_002),
+                KnownNode {
+                    protocol_version: Some(ProtocolVersion(170_190)),
+                    ..node("/Zakura:1.9.0/", 3_500_002)
+                },
             ),
             (
                 "192.0.2.3:8233".parse().unwrap(),
@@ -616,12 +817,14 @@ mod tests {
              Zcash census (Flux excluded)\n\
              Zcash tip for the height rule: 3500000\n\
              Nodes with a Version message: 4 (3 Zcash, 1 Flux)\n\
-             Advertising protocol 170190 or higher: 3 of 3 (100.0%)\n\
-             Zebra: 2 (2 at 170190+)\n  \
+             Ready for NU8 (protocol 170210 or higher): 2 of 3 (66.7%)\n\
+             Behind NU8: 1\n  \
+             /Zakura:1.9.0/ at protocol 170190: 1\n\
+             Zebra: 2 (2 at 170210+)\n  \
              4.0.0: 1\n  \
              4.1.0: 1\n\
-             Zakura: 1 (1 at 170190+)\n  \
-             1.3.1: 1\n"
+             Zakura: 1 (0 at 170210+)\n  \
+             1.9.0: 1\n"
         );
 
         // The flag overrides the estimate.
@@ -696,6 +899,7 @@ mod tests {
             .unwrap();
         let run = read();
         assert_eq!(run["complete"], false);
+        assert!(run.get("still_running").is_none()); // only a snapshot carries it
         assert_eq!(run["written_at"], "2026-10-12T14:30:00Z");
         assert_eq!(run["sent_version"], 1);
         assert_eq!(run["attempted"], 1);
@@ -833,6 +1037,7 @@ mod tests {
                 GossipedAddr {
                     services: 1,
                     last_seen: 1_795_600_000,
+                    named_at: Instant::now(),
                 },
             )]),
         )]);
@@ -847,5 +1052,145 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rolling_snapshot_counts_its_window() {
+        let since = Utc.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();
+        let window = Duration::from_secs(9_000);
+        let heard = |minutes: i64| KnownNode {
+            last_seen: Some(since + chrono::Duration::minutes(minutes)),
+            ..node("/Zebra:7.1.0/", 3_500_000)
+        };
+        let at = |ip: &str| -> SocketAddr { format!("{ip}:8233").parse().unwrap() };
+        let nodes = HashMap::from([
+            (at("192.0.2.1"), heard(20)),
+            (
+                at("192.0.2.2"), // its last Version is from before the window, and it closes on us since
+                KnownNode {
+                    last_failure: Some("closed before Version".into()),
+                    ..heard(-1)
+                },
+            ),
+            (at("192.0.2.3"), heard(0)),
+            (at("192.0.2.4"), KnownNode::default()), // never dialed
+            (
+                at("192.0.2.5"), // took a connection once, before the window
+                KnownNode {
+                    connection_attempts: 9,
+                    last_connected: Instant::now().checked_sub(window * 2),
+                    last_failure: Some("refused".into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let kept = in_window(&nodes, since, window);
+        let census = Census::new(&kept, TIP);
+        let ips: Vec<_> = census.records.iter().map(|r| r.ip.to_string()).collect();
+        assert_eq!(ips, ["192.0.2.1", "192.0.2.3"]);
+        // Every attempted address is in one file or the other.
+        assert_eq!(
+            census.funnel,
+            Funnel {
+                known: 5,
+                attempted: 4,
+                connected: 3,
+                failures: vec![("closed before Version", 1), ("refused", 1)],
+            }
+        );
+        assert_eq!(census.unanswered.len(), 2);
+
+        let dir = std::env::temp_dir().join(format!("window-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let now = since + chrono::Duration::seconds(9_000);
+        let folder =
+            write_snapshot(&nodes, &Gossip::default(), false, TIP, &dir, since, now).unwrap();
+        let run: serde_json::Value =
+            serde_json::from_str(&lines(&folder.join("run-20261012T140000Z.ndjson.gz"))[0])
+                .unwrap();
+        assert_eq!(run["connected"], 3);
+        assert_eq!(run["sent_version"], 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rolling_snapshot_is_one_folder_written_whole_with_a_complete_run_record() {
+        let since = Utc.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();
+        let now = since + chrono::Duration::minutes(150);
+        let nodes = HashMap::from([
+            (
+                "192.0.2.1:8233".parse().unwrap(),
+                node("/Zebra:7.1.0/", 3_500_000),
+            ),
+            (
+                "192.0.2.2:8233".parse().unwrap(),
+                KnownNode {
+                    connection_attempts: 2,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let dir = std::env::temp_dir().join(format!("snapshot-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let folder =
+            write_snapshot(&nodes, &Gossip::default(), false, TIP, &dir, since, now).unwrap();
+
+        assert_eq!(folder, dir.join("20261012T163000Z")); // named by when it was written
+        let mut names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        // Inside, the files carry the window's start, which is the census's start
+        assert_eq!(
+            names,
+            [
+                "census-20261012T140000Z.ndjson.gz",
+                "gossip-20261012T140000Z.ndjson.gz",
+                "run-20261012T140000Z.ndjson.gz",
+                "unanswered-20261012T140000Z.ndjson.gz"
+            ]
+        );
+        let run: serde_json::Value =
+            serde_json::from_str(&lines(&folder.join("run-20261012T140000Z.ndjson.gz"))[0])
+                .unwrap();
+        assert_eq!(run["complete"], true);
+        // A snapshot says the crawler is still dialing, so a spot check keeps away from its nodes
+        assert_eq!(run["still_running"], true);
+        assert_eq!(run["run_start"], "2026-10-12T14:00:00Z");
+        assert_eq!(run["written_at"], "2026-10-12T16:30:00Z");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1); // and no half-written folder beside it
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_census_line_carries_the_readings_of_its_window() {
+        let since = Utc.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();
+        let reading = |minutes: i64, height| Reading {
+            at: since + chrono::Duration::minutes(minutes),
+            height,
+            clock_offset_s: 2,
+        };
+        let addr: SocketAddr = "192.0.2.1:8233".parse().unwrap();
+        let mut heard = node("/Zebra:7.1.0/", 3_500_010);
+        heard.readings = vec![
+            reading(-6, 3_499_990),
+            reading(0, 3_500_000),
+            reading(5, 3_500_010),
+        ];
+        let nodes = in_window(
+            &HashMap::from([(addr, heard)]),
+            since,
+            Duration::from_secs(9_000),
+        );
+
+        let line =
+            serde_json::to_string(&CensusRecord::new(addr, &nodes[&addr], TIP).unwrap()).unwrap();
+        assert!(line.ends_with(concat!(
+            r#""versions":3,"readings":[{"at":"2026-10-12T14:00:00Z","height":3500000,"clock_offset_s":2},"#,
+            r#"{"at":"2026-10-12T14:05:00Z","height":3500010,"clock_offset_s":2}]}"#
+        )));
     }
 }

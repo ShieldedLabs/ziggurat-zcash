@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     net::SocketAddr,
     time::{Duration, Instant},
@@ -9,6 +10,8 @@ use parking_lot::RwLock;
 use time::OffsetDateTime;
 use ziggurat_core_crawler::connection::KnownConnection;
 use ziggurat_zcash::protocol::payload::{addr::NetworkAddr, ProtocolVersion, VarStr};
+
+use crate::metrics::ZCASH_P2P_DEFAULT_MAINNET_PORT;
 
 /// The elapsed time before a connection should be regarded as inactive.
 pub const LAST_SEEN_CUTOFF: u64 = 10 * 60;
@@ -23,11 +26,18 @@ const RETRY_BACKOFF_MAX_DOUBLINGS: u8 = 5;
 
 /// The addresses kept from one node, which bounds what a peer that invents them can take.
 const MAX_GOSSIP_PER_SOURCE: usize = 5_000;
-/// Gossip entries kept in all, about 160 MB. The per-source cap alone lets one host
+/// Gossip entries kept in all. The per-source cap alone lets one host
 /// with many ports fill memory, since every ip:port is its own source.
-const MAX_GOSSIP_TOTAL: usize = 2_000_000;
-/// Gossip entries kept from one host over all its ports: four full sources' worth.
-const MAX_GOSSIP_PER_HOST: usize = 4 * MAX_GOSSIP_PER_SOURCE;
+const MAX_GOSSIP_TOTAL: usize = 500_000;
+/// Addresses known in all. A crawl of eleven hours knew 19,000 and held 185,000 gossip entries.
+/// With both limits full and the copies the main loop makes, the crawler fits in 2 GB.
+const MAX_KNOWN_NODES: usize = 100_000;
+/// Addresses known on one operator's network. The most ports heard for one IP is 63.
+const MAX_KNOWN_PER_OPERATOR: usize = 1_000;
+/// How long a host's port is held without a Version before peers' votes can move it.
+const PORT_TRIAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Gossip entries kept from one operator's network: four full sources' worth.
+const MAX_GOSSIP_PER_OPERATOR: usize = 4 * MAX_GOSSIP_PER_SOURCE;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum ConnectionState {
@@ -38,13 +48,26 @@ pub enum ConnectionState {
     Connected,
 }
 
+/// How many readings a node keeps: at one contact per five minutes, about five hours, which
+/// covers the snapshot window.
+// shortcut: a crawl with a longer window loses the oldest readings, raise this with the window.
+pub const READINGS_KEPT: usize = 64;
+
+/// One Version message a node sent: when it arrived, and what it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub at: DateTime<Utc>,
+    pub height: i32,
+    pub clock_offset_s: i64,
+}
+
 /// A node encountered in the network or obtained from one of the peers.
 #[derive(Debug, Default, Clone)]
 pub struct KnownNode {
     // The address is omitted, as it's a key in the owning HashMap.
     /// The last time the node was successfully connected to.
     pub last_connected: Option<Instant>,
-    /// The last time a connection to the node ended.
+    /// The last time a connection to the node ended, or a dial to it failed.
     pub last_disconnected: Option<Instant>,
     /// The time it took to complete a connection.
     pub handshake_time: Option<Duration>,
@@ -70,8 +93,15 @@ pub struct KnownNode {
     pub versions: u32,
     /// The node's clock minus ours, in seconds, at its latest Version.
     pub clock_offset_s: Option<i64>,
+    /// The node's Version messages, oldest first, up to the newest `READINGS_KEPT`.
+    pub readings: Vec<Reading>,
+    /// When the latest trial of this port began: the first dial, or the first after an older
+    /// trial ran out.
+    pub trial_start: Option<Instant>,
     /// The time of the latest connection attempt.
     pub last_attempt: Option<Instant>,
+    /// When the latest Version arrived.
+    pub last_version: Option<Instant>,
     /// Why the node sent no Version message on the latest attempt.
     pub last_failure: Option<String>,
     /// The node's state.
@@ -81,13 +111,16 @@ pub struct KnownNode {
 /// Why a node is due for a connection attempt. The crawler tries the classes in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Retry {
+    /// The node sent its Version before. It goes first, so a node we can read is read again
+    /// as soon as its host has rested, and its readings keep coming.
+    Answered,
     /// The node accepted TCP but closed before its Version message, because its inbound
-    /// slots were full. A slot can free up at any time, so the crawler retries on every
-    /// crawl loop. Zebra does not count these rejected attempts against our IP.
+    /// slots were full. A slot can free up at any time, so it is due as soon as its host has
+    /// rested.
     SlotsFull,
     /// The crawler never tried the address.
     New,
-    /// The node sent its Version before, or the address failed at the TCP level.
+    /// The address failed at the TCP level, whether or not it answered before.
     Later,
 }
 
@@ -95,8 +128,25 @@ impl KnownNode {
     /// A dial is about to start. It clears the reason of an older failure, so the exported
     /// reason is this attempt's. Cleared here, ahead of the connect: a peer that accepts
     /// and closes at once can have its close recorded before the connect call returns.
-    pub fn dial_started(&mut self) {
+    pub fn dial_started(&mut self, at: Instant) {
         self.last_failure = None;
+        // Stamped at the start, so a dial still in flight already holds its host's five minutes.
+        self.last_attempt = Some(at);
+        if !self.on_trial(at) {
+            self.trial_start = Some(at);
+        }
+    }
+
+    /// Whether the port is held at `now`: a trial began, or a Version came, inside `PORT_TRIAL`.
+    fn on_trial(&self, now: Instant) -> bool {
+        self.trial_start
+            .max(self.last_version)
+            .is_some_and(|at| now.saturating_duration_since(at) < PORT_TRIAL)
+    }
+
+    /// Whether the latest dial has brought a Version.
+    pub fn answered_dial(&self) -> bool {
+        self.last_version.is_some() && self.last_version >= self.last_attempt
     }
 
     /// Records a TCP connect.
@@ -105,10 +155,20 @@ impl KnownNode {
         self.last_connected = Some(at);
     }
 
-    /// Records a Version message that says `theirs` and arrived at `ours`.
-    pub fn saw_version(&mut self, theirs: OffsetDateTime, ours: OffsetDateTime) {
+    /// Records a Version message that says `theirs` and `height`, and arrived at `ours`.
+    pub fn saw_version(&mut self, theirs: OffsetDateTime, ours: OffsetDateTime, height: i32) {
+        let clock_offset_s = (theirs - ours).whole_seconds();
         self.versions += 1;
-        self.clock_offset_s = Some((theirs - ours).whole_seconds());
+        self.last_version = Some(Instant::now());
+        self.clock_offset_s = Some(clock_offset_s);
+        if self.readings.len() == READINGS_KEPT {
+            self.readings.remove(0);
+        }
+        self.readings.push(Reading {
+            at: DateTime::from_timestamp(ours.unix_timestamp(), 0).unwrap_or_default(),
+            height,
+            clock_offset_s,
+        });
     }
 
     /// Returns why the node is due for a connection attempt at `now`, or `None` if it is not due.
@@ -117,10 +177,10 @@ impl KnownNode {
             time.map_or(Duration::MAX, |time| now.saturating_duration_since(time))
         };
 
-        if self.protocol_version.is_some() {
+        if self.protocol_version.is_some() && self.connection_failures == 0 {
             // The window runs from the end of the last session, or its start while none ended.
             let last = self.last_connected.max(self.last_disconnected);
-            (since(last) >= RECONNECT_INTERVAL).then_some(Retry::Later)
+            (since(last) >= RECONNECT_INTERVAL).then_some(Retry::Answered)
         } else if self.last_connected.is_some() && self.connection_failures == 0 {
             Some(Retry::SlotsFull)
         } else if self.connection_attempts == 0 {
@@ -136,12 +196,113 @@ impl KnownNode {
     }
 }
 
+/// What Zebra counts as one peer for its inbound limit: an IPv4 address, or an IPv6 /64.
+pub fn host(addr: &SocketAddr) -> [u8; 16] {
+    match addr.ip().to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        std::net::IpAddr::V6(v6) => {
+            let mut prefix = v6.octets();
+            prefix[8..].fill(0);
+            prefix
+        }
+    }
+}
+
+/// The network one operator is likely to hold: an IPv4 address, or an IPv6 /48. A /48 is 65,536
+/// hosts to Zebra, so a vote or a limit per host would give its operator that many.
+fn operator(addr: &SocketAddr) -> [u8; 16] {
+    let mut net = host(addr);
+    if addr.ip().to_canonical().is_ipv6() {
+        net[6..].fill(0);
+    }
+    net
+}
+
+/// Whether an address can be a node on the public internet. A peer can name any address, and
+/// a private one would point the crawler at its own network.
+pub fn is_public(addr: &SocketAddr) -> bool {
+    let routable = match addr.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        // The global unicast range.
+        std::net::IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    };
+    routable && addr.port() != 0
+}
+
+/// The addresses to dial at `now`: one contact per host per `RECONNECT_INTERVAL` from the end
+/// of the last, whatever became of it, and one port per IP. The first dial picks the port that
+/// the most operators name (`named_by`), 8233 in a tie. The crawl holds it for `PORT_TRIAL`, and
+/// for as long after that as it sends Versions. Then the votes decide again. Peers name dozens of ports for some IPs, and trying them all
+/// would be a port scan. `order` is the caller's preference, most wanted first.
+pub fn due_politely(
+    nodes: &HashMap<SocketAddr, KnownNode>,
+    named_by: &HashMap<SocketAddr, usize>,
+    order: Vec<(Retry, SocketAddr)>,
+    now: Instant,
+) -> Vec<SocketAddr> {
+    let mut latest: HashMap<[u8; 16], Instant> = HashMap::new();
+    let mut ports = HashMap::new();
+    for (addr, node) in nodes {
+        // A port that connects without a Version can be a node with full slots, or no node.
+        let connects = node
+            .last_connected
+            .is_some_and(|at| now.saturating_duration_since(at) < PORT_TRIAL);
+        let rank = (
+            // The port in use, then one that connects or was never tried, then a dead one.
+            match node.on_trial(now) {
+                true => 2,
+                false if connects || node.trial_start.is_none() => 1,
+                false => 0,
+            },
+            named_by.get(addr).copied().unwrap_or(0),
+            connects,
+            addr.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT,
+            Reverse(addr.port()),
+        );
+        let best = ports.entry(addr.ip().to_canonical()).or_insert(rank);
+        *best = (*best).max(rank);
+        for at in [
+            node.last_attempt,
+            node.last_connected,
+            node.last_disconnected,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let seen = latest.entry(host(addr)).or_insert(at);
+            *seen = (*seen).max(at);
+        }
+    }
+    let mut taken = HashSet::new();
+    order
+        .into_iter()
+        .map(|(_, addr)| addr)
+        .filter(|addr| {
+            let rested = latest
+                .get(&host(addr))
+                .is_none_or(|at| now.saturating_duration_since(*at) >= RECONNECT_INTERVAL);
+            let (.., Reverse(port)) = ports[&addr.ip().to_canonical()];
+            rested && addr.port() == port && taken.insert(host(addr))
+        })
+        .collect()
+}
+
 /// An address as one node described it.
 #[derive(Debug, Clone, Copy)]
 pub struct GossipedAddr {
     pub services: u64,
     /// When that node says it last saw the address, in Unix seconds.
     pub last_seen: i64,
+    /// When that node last named the address to us.
+    pub named_at: Instant,
 }
 
 /// What each node told us about other addresses. It proves the node heard of an address.
@@ -155,40 +316,96 @@ pub struct KnownNetwork {
     pub gossip: RwLock<Gossip>,
     /// Entries in `gossip`, counted as they are added, so the total cap is one comparison.
     gossip_held: std::sync::atomic::AtomicUsize,
-    /// Set once an address was turned away at the total cap, so the run record can say the
+    /// When gossip was last turned away at the total cap, so the run record can say the
     /// gossip file is cut. The cap is first come, first kept.
-    gossip_refused: std::sync::atomic::AtomicBool,
+    refused_at: RwLock<Option<Instant>>,
 }
 
 impl KnownNetwork {
-    /// Extends the list of known nodes and connections.
+    /// Extends the list of known nodes and connections, up to the caps on known nodes.
     pub fn add_addrs(&self, source: SocketAddr, listening_addrs: &[SocketAddr]) {
-        {
-            let connections = &mut self.connections.write();
-            for addr in listening_addrs {
+        let mut nodes = self.nodes.write();
+        nodes.entry(source).or_default();
+        let mut held: HashMap<_, usize> = HashMap::new();
+        for addr in nodes.keys() {
+            *held.entry(operator(addr)).or_default() += 1;
+        }
+        for addr in listening_addrs {
+            if nodes.contains_key(addr) {
+                continue;
+            }
+            let held = held.entry(operator(addr)).or_default();
+            if nodes.len() < MAX_KNOWN_NODES && *held < MAX_KNOWN_PER_OPERATOR {
+                nodes.entry(*addr).or_default();
+                *held += 1;
+            }
+        }
+        let mut connections = self.connections.write();
+        for addr in listening_addrs {
+            if nodes.contains_key(addr) {
                 connections.insert(KnownConnection::new(source, *addr));
             }
         }
-        let mut nodes = self.nodes.write();
-        nodes.entry(source).or_default();
-        listening_addrs.iter().for_each(|addr| {
-            nodes.entry(*addr).or_default();
+    }
+
+    /// How many operators name each address. One counts once, however often it says so.
+    pub fn named_by(&self) -> HashMap<SocketAddr, usize> {
+        let gossip = self.gossip.read();
+        let pairs: HashSet<_> = gossip
+            .iter()
+            .flat_map(|(from, known)| known.keys().map(|addr| (operator(from), *addr)))
+            .collect();
+        let mut named = HashMap::new();
+        for (_, addr) in pairs {
+            *named.entry(addr).or_default() += 1;
+        }
+        named
+    }
+
+    /// Drops what nobody has said for a whole `window`, so a crawl can run for weeks: the
+    /// gossip, and each address that is no longer named and took no connection in the window.
+    /// One contacted in the last five minutes stays, since its host is still resting.
+    pub fn forget_unnamed(&self, now: Instant, window: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let recent = |at: Instant, within| now.saturating_duration_since(at) <= within;
+        let mut gossip = self.gossip.write();
+        gossip.retain(|_, known| {
+            known.retain(|_, said| recent(said.named_at, window));
+            !known.is_empty()
         });
+        self.gossip_held
+            .store(gossip.values().map(HashMap::len).sum(), Relaxed);
+        let named: HashSet<_> = gossip.values().flat_map(HashMap::keys).collect();
+        self.nodes.write().retain(|addr, node| {
+            named.contains(addr)
+                || node.last_connected.is_some_and(|at| recent(at, window))
+                || node
+                    .last_attempt
+                    .max(node.last_disconnected)
+                    .is_some_and(|at| recent(at, RECONNECT_INTERVAL))
+        });
+        self.refused_at.write().take_if(|at| !recent(*at, window));
     }
 
-    /// Keeps what `source` said about other addresses, the newest sighting of each.
-    pub fn add_gossip(&self, source: SocketAddr, addrs: &[NetworkAddr]) {
-        self.add_gossip_capped(source, addrs, MAX_GOSSIP_TOTAL);
+    /// Keeps what `source` said about other addresses, the newest sighting of each. Returns the
+    /// addresses it holds from `source` afterwards, out of `addrs`.
+    pub fn add_gossip(&self, source: SocketAddr, addrs: &[NetworkAddr]) -> Vec<SocketAddr> {
+        self.add_gossip_capped(source, addrs, MAX_GOSSIP_TOTAL)
     }
 
-    fn add_gossip_capped(&self, source: SocketAddr, addrs: &[NetworkAddr], total_cap: usize) {
+    fn add_gossip_capped(
+        &self,
+        source: SocketAddr,
+        addrs: &[NetworkAddr],
+        total_cap: usize,
+    ) -> Vec<SocketAddr> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut gossip = self.gossip.write(); // the count only changes under this lock
                                               // Every ip:port is its own source, so one host on many ports would otherwise take
                                               // the whole total and every later source would be turned away.
         let mut host_held: usize = gossip
             .iter()
-            .filter(|(from, _)| from.ip() == source.ip())
+            .filter(|(from, _)| operator(from) == operator(&source))
             .map(|(_, known)| known.len())
             .sum();
         let known = gossip.entry(source).or_default();
@@ -196,28 +413,31 @@ impl KnownNetwork {
             let new = GossipedAddr {
                 services: addr.services,
                 last_seen: addr.last_seen.map_or(0, |time| time.unix_timestamp()),
+                named_at: Instant::now(),
             };
             let under_total = self.gossip_held.load(Relaxed) < total_cap;
             let room = known.len() < MAX_GOSSIP_PER_SOURCE
-                && host_held < MAX_GOSSIP_PER_HOST
+                && host_held < MAX_GOSSIP_PER_OPERATOR
                 && under_total;
             if !under_total && !known.contains_key(&addr.addr) {
-                self.gossip_refused.store(true, Relaxed);
+                *self.refused_at.write() = Some(new.named_at);
             }
-            let keep = known
-                .get(&addr.addr)
-                .map_or(room, |old| new.last_seen > old.last_seen);
+            let keep = known.get_mut(&addr.addr).map_or(room, |old| {
+                old.named_at = new.named_at;
+                new.last_seen > old.last_seen
+            });
             if keep && known.insert(addr.addr, new).is_none() {
                 self.gossip_held.fetch_add(1, Relaxed);
                 host_held += 1;
             }
         }
+        let named = addrs.iter().map(|addr| addr.addr);
+        named.filter(|addr| known.contains_key(addr)).collect()
     }
 
     /// Whether any gossiped address was turned away at the total cap.
     pub fn gossip_full(&self) -> bool {
-        self.gossip_refused
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.refused_at.read().is_some()
     }
 
     /// Sets the node's connection state.
@@ -270,6 +490,227 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_ip_is_dialed_on_one_port_until_that_port_stays_dead_for_a_day() {
+        let start = Instant::now();
+        let at = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        let due = |nodes: &HashMap<SocketAddr, KnownNode>, named: &[(u16, usize)], now| {
+            let order = nodes.keys().map(|a| (Retry::New, *a)).collect();
+            let named = named.iter().map(|(port, n)| (at(*port), *n)).collect();
+            let due = due_politely(nodes, &named, order, now);
+            due.iter().map(SocketAddr::port).collect::<Vec<_>>()
+        };
+        let mut nodes: HashMap<_, _> = [8233, 9000]
+            .map(|port| (at(port), KnownNode::default()))
+            .into();
+
+        // The port most hosts name, and 8233 in a tie. One peer can't outvote the rest.
+        assert_eq!(due(&nodes, &[(9000, 100), (8233, 1)], start), [9000]);
+        assert_eq!(due(&nodes, &[(9000, 2), (8233, 2)], start), [8233]);
+
+        // Once dialed it holds, whatever peers say next, also under the mapped form of the IP.
+        nodes.get_mut(&at(9000)).unwrap().dial_started(start);
+        let mapped = "[::ffff:192.0.2.1]:8233".parse().unwrap();
+        nodes.insert(mapped, KnownNode::default());
+        let later = start + PORT_TRIAL - Duration::from_secs(1);
+        assert_eq!(due(&nodes, &[(8233, 50)], later), [9000]);
+
+        // A day without a Version frees it, also when something else answers on that port. One
+        // that connects stays in a tie, since a node with full slots looks the same.
+        let day = start + PORT_TRIAL;
+        assert_eq!(due(&nodes, &[(8233, 50)], day), [8233]);
+        nodes.get_mut(&at(9000)).unwrap().tcp_connected(later);
+        let rested = later + RECONNECT_INTERVAL;
+        assert_eq!(due(&nodes, &[(9000, 1), (8233, 50)], rested), [8233]);
+        assert_eq!(due(&nodes, &[(9000, 9), (8233, 9)], rested), [9000]);
+
+        // A Version holds it for another day.
+        nodes.get_mut(&at(9000)).unwrap().last_version = Some(later);
+        assert_eq!(due(&nodes, &[(8233, 50)], rested), [9000]);
+
+        // Once both are dead, a new dial starts a new trial, so votes move it once a day at most.
+        let dead = later + PORT_TRIAL;
+        nodes.get_mut(&at(8233)).unwrap().dial_started(start);
+        nodes.remove(&mapped);
+        assert_eq!(due(&nodes, &[(8233, 9)], dead), [8233]);
+        nodes.get_mut(&at(8233)).unwrap().dial_started(dead);
+        let next = dead + RECONNECT_INTERVAL;
+        assert_eq!(due(&nodes, &[(9000, 50)], next), [8233]);
+    }
+
+    #[test]
+    fn a_host_rests_from_the_end_of_its_last_session() {
+        let now = Instant::now();
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+        let ended: SocketAddr = "[2001:db8::1]:8233".parse().unwrap();
+        let sibling: SocketAddr = "[2001:db8::2]:8233".parse().unwrap();
+        let mut nodes = HashMap::from([
+            (
+                ended,
+                KnownNode {
+                    trial_start: ago(400),
+                    last_attempt: ago(400),
+                    last_connected: ago(400),
+                    last_disconnected: ago(299),
+                    ..Default::default()
+                },
+            ),
+            (sibling, KnownNode::default()),
+        ]);
+        let due =
+            |nodes: &_| due_politely(nodes, &HashMap::new(), vec![(Retry::New, sibling)], now);
+        assert!(due(&nodes).is_empty());
+        nodes.get_mut(&ended).unwrap().last_disconnected = ago(300);
+        assert_eq!(due(&nodes), [sibling]);
+    }
+
+    #[test]
+    fn an_operator_has_one_vote_for_an_address() {
+        let network = KnownNetwork::default();
+        let addr = SocketAddr::from(([192, 0, 2, 9], 9000));
+        for from in [
+            "192.0.2.1:8233",
+            "192.0.2.1:9999",
+            "[2001:db8::1]:8233",
+            "[2001:db8:0:ffff::2]:8233",
+        ] {
+            let said = [NetworkAddr::new(addr), NetworkAddr::new(addr)];
+            network.add_gossip(from.parse().unwrap(), &said);
+        }
+        assert_eq!(network.named_by()[&addr], 2);
+    }
+
+    #[test]
+    fn an_address_nobody_names_for_a_window_is_forgotten() {
+        let network = KnownNetwork::default();
+        let at = |n| SocketAddr::from(([192, 0, 2, n], 8233));
+        let (peer, named, resting) = (at(1), at(2), at(3));
+        let window = Duration::from_secs(9_000);
+        let start = Instant::now();
+        network.add_gossip(peer, &[NetworkAddr::new(named), NetworkAddr::new(resting)]);
+        network.add_addrs(peer, &[named, resting]);
+        let later = start + window + Duration::from_secs(60);
+        {
+            let mut nodes = network.nodes.write();
+            nodes.get_mut(&peer).unwrap().tcp_connected(start);
+            nodes.get_mut(&resting).unwrap().dial_started(later);
+        }
+
+        network.forget_unnamed(start + window, window);
+        assert_eq!((network.num_nodes(), network.gossip.read().len()), (3, 1));
+
+        // A node that took a connection stays, and so does one whose host is still resting.
+        let connected = later - Duration::from_secs(600);
+        network.nodes.write().get_mut(&peer).unwrap().last_connected = Some(connected);
+        network.forget_unnamed(later, window);
+        let nodes = network.nodes();
+        assert!(nodes.contains_key(&peer) && nodes.contains_key(&resting));
+        assert!(!nodes.contains_key(&named));
+        assert!(network.gossip.read().is_empty());
+        network.forget_unnamed(connected + window, window);
+        assert_eq!(network.num_nodes(), 1);
+        // One that has taken none for a window goes too, or a crawl of weeks would fill up.
+        network.forget_unnamed(later + window, window);
+        assert_eq!(network.num_nodes(), 0);
+    }
+
+    #[test]
+    fn known_addresses_are_capped() {
+        let network = KnownNetwork::default();
+        let source = SocketAddr::from(([192, 0, 2, 1], 8233));
+        let addrs: Vec<SocketAddr> = (1..=MAX_KNOWN_NODES as u32 + 5)
+            .map(|n| SocketAddr::from((std::net::Ipv4Addr::from(n), 1)))
+            .collect();
+        network.add_addrs(source, &addrs);
+        assert_eq!(network.num_nodes(), MAX_KNOWN_NODES);
+        // A refused address leaves no connection behind, and the gossip file is still whole.
+        assert_eq!(network.num_connections(), MAX_KNOWN_NODES - 1);
+        assert!(!network.gossip_full());
+
+        // One IPv6 /48, and one IPv4 address with many ports, hold a small share each.
+        let network = KnownNetwork::default();
+        let many = MAX_KNOWN_PER_OPERATOR as u16 + 5;
+        let v6 = (0..many).map(|n| ([0x2001, 0xdb8, 0, n, 0, 0, 0, 1], 8233).into());
+        let v4 = (0..many).map(|n| ([192, 0, 2, 9], 1 + n).into());
+        network.add_addrs(source, &v6.chain(v4).collect::<Vec<_>>());
+        assert_eq!(network.num_nodes(), 1 + 2 * MAX_KNOWN_PER_OPERATOR);
+    }
+
+    #[test]
+    fn only_public_addresses_are_dialed() {
+        let public = |addr: &str| is_public(&addr.parse().unwrap());
+        for addr in ["8.8.8.8:8233", "100.128.0.1:8233", "[2a01::1]:8233"] {
+            assert!(public(addr), "{addr}");
+        }
+        for addr in [
+            "10.0.0.1:8233",
+            "127.0.0.1:8233",
+            "169.254.169.254:80",
+            "100.64.0.1:8233",
+            "0.0.0.0:8233",
+            "224.0.0.1:8233",
+            "[::1]:8233",
+            "[fd00::1]:8233",
+            "[fe80::1]:8233",
+            "[::ffff:10.0.0.1]:8233",
+            "8.8.8.8:0",
+        ] {
+            assert!(!public(addr), "{addr}");
+        }
+    }
+
+    #[test]
+    fn a_polite_crawl_contacts_a_host_once_in_five_minutes_on_any_port() {
+        let now = Instant::now();
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+        let at = |ip: &str, port: u16| SocketAddr::new(ip.parse().unwrap(), port);
+        let (a1, a2, b, v6a, v6b) = (
+            at("192.0.2.1", 8233),
+            at("192.0.2.1", 18233),
+            at("192.0.2.2", 8233),
+            at("2001:db8::1", 8233),
+            at("2001:db8::2", 8233),
+        );
+        let fresh = KnownNode::default;
+        let all = |nodes: &HashMap<SocketAddr, KnownNode>| {
+            let mut order: Vec<_> = nodes.keys().map(|a| (Retry::New, *a)).collect();
+            order.sort_by_key(|(_, a)| *a);
+            due_politely(nodes, &HashMap::new(), order, now)
+        };
+
+        // Two ports of one host, and two addresses of one IPv6 /64: one dial each.
+        let nodes = HashMap::from([
+            (a1, fresh()),
+            (a2, fresh()),
+            (b, fresh()),
+            (v6a, fresh()),
+            (v6b, fresh()),
+        ]);
+        assert_eq!(all(&nodes), vec![a1, b, v6a]);
+
+        // A dial in flight on one port holds the host: dial_started stamps it.
+        let mut dialling = fresh();
+        dialling.dial_started(now - Duration::from_secs(2));
+        let nodes = HashMap::from([(a1, dialling), (a2, fresh()), (b, fresh())]);
+        assert_eq!(all(&nodes), vec![b]);
+
+        // A node with full slots waits like the rest, and is due again at five minutes.
+        let full = |secs| KnownNode {
+            connection_attempts: 1,
+            last_attempt: ago(secs),
+            last_connected: ago(secs),
+            ..Default::default()
+        };
+        assert_eq!(
+            all(&HashMap::from([(a1, full(299)), (a2, fresh())])),
+            vec![]
+        );
+        assert_eq!(
+            all(&HashMap::from([(a1, full(300)), (a2, fresh())])),
+            vec![a1]
+        );
+    }
+
+    #[test]
     fn retry_test() {
         let now = Instant::now();
         let ago = |secs| Some(now - Duration::from_secs(secs));
@@ -282,7 +723,7 @@ mod tests {
             connection_attempts: 1,
             last_attempt: ago(130),
             last_connected: ago(130),
-            protocol_version: Some(ProtocolVersion(170_190)),
+            protocol_version: Some(ProtocolVersion(170_210)),
             ..Default::default()
         };
         assert_eq!(handshaken.retry(now), None);
@@ -290,14 +731,29 @@ mod tests {
             last_connected: ago(RECONNECT_INTERVAL.as_secs()),
             ..handshaken
         };
-        assert_eq!(handshaken.retry(now), Some(Retry::Later));
+        assert_eq!(handshaken.retry(now), Some(Retry::Answered));
         // A long session waits out the window from its end, not its start.
         let long_session = KnownNode {
             last_connected: ago(RECONNECT_INTERVAL.as_secs() + 60),
             last_disconnected: ago(10),
-            ..handshaken
+            ..handshaken.clone()
         };
         assert_eq!(long_session.retry(now), None);
+        // It is read again ahead of every other class, so its readings keep coming.
+        assert!(Retry::Answered < Retry::SlotsFull);
+
+        // A node that answered before and now fails at the TCP level backs off like any failed address.
+        let refusing = KnownNode {
+            connection_failures: 1,
+            last_attempt: ago(59),
+            ..handshaken.clone()
+        };
+        assert_eq!(refusing.retry(now), None);
+        let refusing = KnownNode {
+            last_attempt: ago(60),
+            ..refusing
+        };
+        assert_eq!(refusing.retry(now), Some(Retry::Later));
 
         // A node with full inbound slots is due on every crawl loop.
         let slots_full = KnownNode {
@@ -410,7 +866,7 @@ mod tests {
             last_failure: Some("Connection refused".into()),
             ..Default::default()
         };
-        node.dial_started();
+        node.dial_started(Instant::now());
         assert_eq!(node.last_failure, None);
         // A peer that accepts and closes at once can have its close recorded before the
         // connect call returns. That reason is this attempt's, and stays.
@@ -442,7 +898,7 @@ mod tests {
             .values()
             .map(|known| known.len())
             .sum();
-        assert_eq!(held, MAX_GOSSIP_PER_HOST);
+        assert_eq!(held, MAX_GOSSIP_PER_OPERATOR);
         // Another host still has its own room.
         network.add_gossip(SocketAddr::from(([192, 0, 2, 2], 1)), &batch(9)[..10]);
         assert_eq!(
@@ -467,8 +923,28 @@ mod tests {
     fn a_version_records_its_count_and_clock_offset() {
         let at = |secs| OffsetDateTime::from_unix_timestamp(secs).unwrap();
         let mut node = KnownNode::default();
-        node.saw_version(at(1_000), at(1_300));
-        node.saw_version(at(2_000), at(1_990));
+        node.saw_version(at(1_000), at(1_300), 10);
+        node.saw_version(at(2_000), at(1_990), 11);
         assert_eq!((node.versions, node.clock_offset_s), (2, Some(10)));
+    }
+
+    #[test]
+    fn every_version_is_kept_as_a_reading_up_to_the_newest_few() {
+        let at = |secs: i64| OffsetDateTime::from_unix_timestamp(secs).unwrap();
+        let mut node = KnownNode::default();
+        node.saw_version(at(1_000), at(1_300), 10);
+        node.saw_version(at(2_000), at(1_990), 11);
+        let said: Vec<_> = node
+            .readings
+            .iter()
+            .map(|r| (r.at.timestamp(), r.height, r.clock_offset_s))
+            .collect();
+        assert_eq!(said, [(1_300, 10, -300), (1_990, 11, 10)]);
+
+        for height in 12..12 + READINGS_KEPT as i32 {
+            node.saw_version(at(3_000), at(3_000), height);
+        }
+        assert_eq!(node.readings.len(), READINGS_KEPT);
+        assert_eq!(node.readings[0].height, 12);
     }
 }
