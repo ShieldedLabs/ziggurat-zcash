@@ -1,0 +1,40 @@
+# The census crawler, run all the time. See README.md here.
+[Unit]
+Description=Zcash census crawler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/crawler \
+  --seed-addrs dnsseed.z.cash mainnet.seeder.shieldedinfra.net mainnet.seeder.zfnd.org \
+  --export-dir /var/lib/zcash-crawler/census \
+  --snapshot-secs 1800
+Environment=RUST_LOG=warn,crawler=info
+WorkingDirectory=/var/lib/zcash-crawler
+
+# The crawler waits five minutes before its first dial, so a restart keeps to
+# one contact per host per five minutes.
+Restart=always
+RestartSec=10
+# It writes its last files on SIGINT.
+KillSignal=SIGINT
+
+# Its own limits hold it to about 1.2 GB, on a 2 GB host.
+MemoryMax=1500M
+LimitNOFILE=8192
+
+DynamicUser=yes
+StateDirectory=zcash-crawler
+StateDirectoryMode=0700
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+# Netlink is for the DNS lookups.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
