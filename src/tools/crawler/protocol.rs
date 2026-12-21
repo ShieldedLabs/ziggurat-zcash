@@ -69,6 +69,7 @@ impl Crawler {
     /// Attempts to connect the crawler to the given address.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<()> {
         let timestamp = Instant::now();
+        self.known_network.dials.write().insert(addr, timestamp);
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
             known_node.dial_started(timestamp);
         }
