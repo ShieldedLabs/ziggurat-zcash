@@ -30,12 +30,12 @@ pub struct Heights {
     shown: HashMap<Operator, VecDeque<Hash>>,
     /// Each operator's real height minus our number for it.
     votes: HashMap<Operator, i64>,
-    /// Whether a reply has built on our first block, which proves it is on the chain.
-    confirmed: bool,
-    /// The operators that replied `Behind` while the first block is unconfirmed. When
-    /// `OPERATORS` have, it is likely off the chain, as after a reorg, and everything starts again.
-    /// They stay here after they are let go, which a `Behind` reply causes, and the first `Tip`
-    /// ends the check.
+    /// The operators whose replies built on our blocks. `OPERATORS` of them confirm the first
+    /// block, since one node can forge a header on top of it.
+    tips: HashSet<Operator>,
+    /// The operators that replied `Behind` while the first block is unconfirmed. When `OPERATORS`
+    /// have, and they outnumber `tips`, the block is likely off the chain, as after a reorg, and
+    /// everything starts again. They stay here after a `Behind` reply lets them go.
     behind: HashSet<Operator>,
     /// Counts those restarts. A request asked before one can't be read after it.
     pub generation: u32,
@@ -101,11 +101,13 @@ impl Heights {
     ) -> Reply {
         let reply = self.place(operator, headers, asked, counts);
         match reply {
-            _ if !counts || self.confirmed => {}
-            Reply::Tip(_) => self.confirmed = true,
+            _ if !counts || self.tips.len() >= OPERATORS => {}
+            Reply::Tip(_) => {
+                self.tips.insert(operator);
+            }
             Reply::Behind => {
                 self.behind.insert(operator);
-                if self.behind.len() == OPERATORS {
+                if self.behind.len() >= OPERATORS && self.behind.len() > self.tips.len() {
                     *self = Self {
                         generation: self.generation + 1,
                         ..Self::default()
@@ -380,18 +382,29 @@ mod tests {
     }
 
     #[test]
-    fn once_a_reply_builds_on_the_first_block_nodes_behind_change_nothing() {
+    fn three_operators_confirm_the_first_block_and_one_cannot() {
         let chain = chain(400);
+        let reply = &chain[200..=205];
+        let full = &chain[1..=160];
+        // One reply, which one node can forge, leaves the restart on.
         let mut heights = started(&chain[199..]);
         let asked = heights.locator();
         assert_eq!(
-            heights.read(op(1), &chain[200..=205], &asked, true),
+            heights.read(op(1), reply, &asked, true),
             Reply::Tip(FIRST + 6)
         );
         for n in [2, 3, 4] {
-            heights.read(op(n), &chain[1..=160], &asked, true);
+            heights.read(op(n), full, &asked, true);
+        }
+        assert_eq!(heights.generation, 1);
+
+        let mut heights = started(&chain[199..]);
+        for n in [1, 2, 3] {
+            heights.read(op(n), reply, &asked, true);
+        }
+        for n in [4, 5, 6, 7] {
+            heights.read(op(n), full, &asked, true);
         }
         assert_eq!(heights.generation, 0);
-        assert_eq!(heights.locator().len(), 1);
     }
 }

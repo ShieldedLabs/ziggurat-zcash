@@ -314,8 +314,8 @@ async fn main() {
                 .known_network
                 .nodes()
                 .into_iter()
-                .filter(|(addr, node)| {
-                    if crawler.hold && node.holdable(addr) {
+                .filter(|(_, node)| {
+                    if crawler.hold && node.is_held() {
                         false
                     } else if node.state == ConnectionState::Connected {
                         if let Some(i) = node.last_connected {
@@ -374,7 +374,11 @@ async fn main() {
             }
             if snapshot_every.is_some() {
                 let window = window.to_std().unwrap_or_default();
-                crawler.known_network.forget_unnamed(Instant::now(), window);
+                crawler.known_network.forget_unnamed(
+                    Instant::now(),
+                    window,
+                    &crawler.held_once_named(),
+                );
             }
 
             if let Some(dir) = &loop_export_dir {

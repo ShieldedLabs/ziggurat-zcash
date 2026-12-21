@@ -2,9 +2,14 @@ use std::{
     collections::HashSet,
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
     time::{Duration, Instant},
 };
+
+use bytes::BytesMut;
 
 use chrono::Utc;
 use futures_util::SinkExt;
@@ -14,7 +19,7 @@ use pea2pea::{
     Config, Connection, ConnectionSide, Node as Pea2PeaNode, Pea2Pea,
 };
 use time::OffsetDateTime;
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Decoder, Framed};
 use tracing::*;
 use ziggurat_zcash::{
     protocol::{
@@ -31,7 +36,7 @@ use ziggurat_zcash::{
 use super::network::KnownNetwork;
 use crate::{
     heights::{Heights, Reply},
-    network::{is_public, operator, ConnectionState, KnownNode},
+    network::{is_public, may_hold, operator, ConnectionState, KnownNode},
 };
 
 pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
@@ -44,11 +49,15 @@ const ASK_HEIGHT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long a headers request with no reply stays open, so a late reply is read against the
 /// blocks it answers, before the node is asked again.
 const HEIGHT_REPLY_WAIT: Duration = Duration::from_secs(15 * 60);
+/// A held node with no reading for this long is let go, well inside the 2.5 hour snapshot window.
+const HELD_SILENCE: Duration = Duration::from_secs(30 * 60);
 /// A reply this soon after the Version is about the same block, most of the time.
 const VOTE_WINDOW: Duration = Duration::from_secs(5);
 /// The longest message read, in bytes. A full headers reply is 238 KB, and no other message the
 /// crawler uses is longer.
 const MAX_MESSAGE_LEN: usize = 256 * 1024;
+/// A message over this needs an open headers request. Addr, the longest other one, is 30 KB.
+const SMALL_MESSAGE_LEN: usize = 64 * 1024;
 /// The characters kept of a node's user agent, which the node can make as long as a message.
 const MAX_USER_AGENT_CHARS: usize = 256;
 /// The protocol's limit on the addresses in one Addr message.
@@ -101,20 +110,25 @@ impl Crawler {
             last.is_none_or(|at| now.saturating_duration_since(at) >= every)
         };
         let mut requests = Vec::new();
+        let mut silent = Vec::new();
         {
             let mut heights = self.heights.lock();
             let mut nodes = self.known_network.nodes.write();
             let held = |addr: &SocketAddr| self.node().is_connected(*addr);
             let operators: HashSet<_> = nodes
                 .iter()
-                .filter(|(addr, node)| node.holdable(addr) && held(addr))
+                .filter(|(addr, node)| node.is_held() && held(addr))
                 .map(|(addr, _)| operator(addr))
                 .collect();
             heights.keep(|operator| operators.contains(operator));
             let locator = heights.locator();
             let heights = &*heights;
             for (addr, node) in nodes.iter_mut() {
-                if !node.holdable(addr) || !held(addr) {
+                if !node.is_held() || !held(addr) {
+                    continue;
+                }
+                if is_silent(node, now) {
+                    silent.push(*addr);
                     continue;
                 }
                 // Still connected, so not forgotten, even while no height comes.
@@ -132,20 +146,33 @@ impl Crawler {
         for (addr, message) in requests {
             let _ = self.unicast(addr, message);
         }
+        for addr in silent {
+            self.node().disconnect(addr).await;
+        }
     }
 
     /// Takes the node lock alone, so call it without the heights lock.
-    fn is_holdable(&self, addr: SocketAddr) -> bool {
+    fn is_held(&self, addr: SocketAddr) -> bool {
         let nodes = self.known_network.nodes.read();
-        nodes.get(&addr).is_some_and(|node| node.holdable(&addr))
+        nodes.get(&addr).is_some_and(KnownNode::is_held)
     }
 
-    /// As `is_holdable`, and the node's blocks count toward ours.
+    /// The held zcashd nodes still connected. zcashd answers one getaddr a connection, while Zebra
+    /// and Zakura renew theirs.
+    pub fn held_once_named(&self) -> HashSet<SocketAddr> {
+        let nodes = self.known_network.nodes.read();
+        let held = nodes.iter().filter(|(addr, node)| {
+            node.is_held() && !node.shapes_heights() && self.node().is_connected(**addr)
+        });
+        held.map(|(addr, _)| *addr).collect()
+    }
+
+    /// As `is_held`, and the node's blocks count toward ours.
     fn shapes_heights(&self, addr: SocketAddr) -> bool {
         let nodes = self.known_network.nodes.read();
         nodes
             .get(&addr)
-            .is_some_and(|node| node.holdable(&addr) && node.shapes_heights())
+            .is_some_and(|node| node.is_held() && node.shapes_heights())
     }
 
     /// Takes a held node's reply to a headers request as its height. Returns false for a node
@@ -153,7 +180,7 @@ impl Crawler {
     fn read_height(&self, source: SocketAddr, headers: &[Header]) -> bool {
         let mut heights = self.heights.lock();
         let mut nodes = self.known_network.nodes.write();
-        let Some(node) = nodes.get_mut(&source).filter(|node| node.holdable(&source)) else {
+        let Some(node) = nodes.get_mut(&source).filter(|node| node.is_held()) else {
             return true;
         };
         let Some((at, locator, _)) = node
@@ -169,6 +196,7 @@ impl Crawler {
         // Its Version is seconds old, so both numbers are for the same block.
         let first = std::mem::take(&mut node.height_is_fresh) && at.elapsed() < VOTE_WINDOW;
         node.height_answered = true;
+        node.big_reply.store(false, Relaxed);
         let height = match reply {
             Reply::Tip(number) => {
                 if let Some(said) = node.start_height.filter(|_| first && counts) {
@@ -248,6 +276,46 @@ impl Crawler {
     }
 }
 
+/// Reads messages up to `SMALL_MESSAGE_LEN`, and one up to `MAX_MESSAGE_LEN` per open headers
+/// request. With the queue per peer, that keeps the worst case near the 1.2 GB the service allows.
+pub struct ReadCodec {
+    inner: MessageCodec,
+    big_reply: Arc<AtomicBool>,
+    /// The message being read was let past the small limit.
+    in_big: bool,
+}
+
+impl Decoder for ReadCodec {
+    type Item = Message;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<Message>> {
+        // The length follows the 4 byte magic and the 12 byte command.
+        if let Some(len) = src.get(16..20) {
+            let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+            if len > SMALL_MESSAGE_LEN && !self.in_big {
+                if !self.big_reply.swap(false, Relaxed) {
+                    let refused = "a message over 64 KB with no headers request open";
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, refused));
+                }
+                self.in_big = true;
+            }
+        }
+        let message = self.inner.decode(src)?;
+        if message.is_some() {
+            self.in_big = false;
+        }
+        Ok(message)
+    }
+}
+
+/// Whether a held node has given no reading for `HELD_SILENCE`. It is let go, so a new Version
+/// says where it is and keeps it in the snapshots.
+fn is_silent(node: &KnownNode, now: Instant) -> bool {
+    let read_at = node.last_height.max(node.last_version);
+    read_at.is_none_or(|at| now.saturating_duration_since(at) >= HELD_SILENCE)
+}
+
 /// Whether a held node is due a headers request at `now`.
 fn height_due(node: &KnownNode, now: Instant) -> bool {
     let Some((at, ..)) = &node.asked_height else {
@@ -279,6 +347,7 @@ fn ask_height(
     let hashes = locator.iter().map(|(_, hash)| *hash).collect();
     node.asked_height = Some((now, locator, heights.generation));
     node.height_answered = false;
+    node.big_reply.store(true, Relaxed);
     node.height_is_fresh = after_version;
     let request = LocatorHashes {
         version: ProtocolVersion(theirs.min(NU8_PROTOCOL_VERSION)),
@@ -322,10 +391,18 @@ impl Reading for Crawler {
     const MESSAGE_QUEUE_DEPTH: usize = 8;
 
     type Message = Message;
-    type Codec = MessageCodec;
+    type Codec = ReadCodec;
 
-    fn codec(&self, _addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        MessageCodec::with_max_message_len(MAX_MESSAGE_LEN)
+    fn codec(&self, addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
+        let nodes = self.known_network.nodes.read();
+        ReadCodec {
+            inner: MessageCodec::with_max_message_len(MAX_MESSAGE_LEN),
+            big_reply: nodes
+                .get(&addr)
+                .map(|node| node.big_reply.clone())
+                .unwrap_or_default(),
+            in_big: false,
+        }
     }
 
     async fn process_message(&self, source: SocketAddr, message: Self::Message) -> io::Result<()> {
@@ -351,7 +428,7 @@ impl Reading for Crawler {
                 // In theory, zero length addr response has no sense but it's not
                 // forbidden by the standard so we should handle it. (that's why there is len == 1
                 // condition preventing address comparision to source when len would be 0).
-                let held = self.hold && self.is_holdable(source);
+                let held = self.hold && self.is_held(source);
                 if !held && (len > 1 || (len == 1 && addr.addrs[0].addr != source)) {
                     self.node().disconnect(source).await;
                     self.known_network
@@ -387,22 +464,29 @@ impl Reading for Crawler {
             }
             Message::Version(ver) => {
                 // Update source node with information from version.
-                if let Some(known_node) = self.known_network.nodes.write().get_mut(&source) {
-                    known_node.saw_version(
-                        ver.timestamp,
-                        OffsetDateTime::now_utc(),
-                        ver.start_height,
-                    );
-                    known_node.protocol_version = Some(ver.version);
-                    let user_agent = ver.user_agent.0.chars().take(MAX_USER_AGENT_CHARS);
-                    known_node.user_agent = Some(VarStr(user_agent.collect()));
-                    known_node.services = Some(ver.services);
-                    known_node.start_height = Some(ver.start_height);
-                    known_node.relay = Some(ver.relay);
-                    known_node.last_failure = None;
-                    let now = Utc::now();
-                    known_node.first_seen.get_or_insert(now);
-                    known_node.last_seen = Some(now);
+                {
+                    let mut nodes = self.known_network.nodes.write();
+                    if let Some(known_node) = nodes.get_mut(&source) {
+                        known_node.saw_version(
+                            ver.timestamp,
+                            OffsetDateTime::now_utc(),
+                            ver.start_height,
+                        );
+                        known_node.protocol_version = Some(ver.version);
+                        let user_agent = ver.user_agent.0.chars().take(MAX_USER_AGENT_CHARS);
+                        known_node.user_agent = Some(VarStr(user_agent.collect()));
+                        known_node.services = Some(ver.services);
+                        known_node.start_height = Some(ver.start_height);
+                        known_node.relay = Some(ver.relay);
+                        known_node.last_failure = None;
+                        let now = Utc::now();
+                        known_node.first_seen.get_or_insert(now);
+                        known_node.last_seen = Some(now);
+                    }
+                    let held = self.hold && may_hold(&nodes, &source);
+                    if let Some(known_node) = nodes.get_mut(&source) {
+                        known_node.held = held;
+                    }
                 }
 
                 let _ = self.unicast(source, Message::Verack)?.await;
@@ -424,7 +508,7 @@ impl Reading for Crawler {
                         let mut nodes = self.known_network.nodes.write();
                         nodes
                             .get_mut(&source)
-                            .filter(|node| node.holdable(&source))
+                            .filter(|node| node.is_held())
                             .and_then(|node| {
                                 ask_height(source, node, &heights, Instant::now(), true)
                             })
@@ -466,6 +550,8 @@ impl Disconnect for Crawler {
             }
             known_node.state = ConnectionState::Disconnected;
             known_node.last_disconnected = Some(Instant::now());
+            known_node.held = false;
+            known_node.big_reply.store(false, Relaxed);
         }
     }
 }
@@ -490,6 +576,33 @@ mod tests {
         };
         assert!(read(MAX_ADDRS_PER_MESSAGE).unwrap().is_some());
         assert!(read(9 * MAX_ADDRS_PER_MESSAGE).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_large_message_passes_only_once_per_open_headers_request() {
+        let crawler = Crawler::new("/test/".into()).await;
+        let addr: SocketAddr = ([192, 0, 2, 1], 8233).into();
+        crawler.known_network.add_addrs(addr, &[addr]);
+        // 3,000 addresses are about 90 KB: over the small limit, under the large one.
+        let large = || {
+            let message = Message::Addr(Addr::new(vec![NetworkAddr::new(addr); 3_000]));
+            let mut bytes = bytes::BytesMut::new();
+            MessageCodec::default().encode(message, &mut bytes).unwrap();
+            bytes
+        };
+        let mut codec = Reading::codec(&crawler, addr, ConnectionSide::Initiator);
+        assert!(codec.decode(&mut large()).is_err());
+
+        crawler.known_network.nodes.read()[&addr]
+            .big_reply
+            .store(true, Relaxed);
+        // Half a message first, as a socket can give it.
+        let mut bytes = large();
+        let rest = bytes.split_off(bytes.len() / 2);
+        assert!(codec.decode(&mut bytes).unwrap().is_none());
+        bytes.unsplit(rest);
+        assert!(codec.decode(&mut bytes).unwrap().is_some());
+        assert!(codec.decode(&mut large()).is_err());
     }
 
     #[tokio::test]
@@ -591,5 +704,25 @@ mod tests {
         assert!(height_due(&node, start + HEIGHT_REPLY_WAIT));
         node.height_answered = true;
         assert!(height_due(&node, start + ASK_HEIGHT_INTERVAL));
+    }
+
+    #[test]
+    fn a_held_node_with_no_reading_is_let_go() {
+        let start = Instant::now();
+        let mut node = KnownNode {
+            last_version: Some(start),
+            ..Default::default()
+        };
+        assert!(!is_silent(
+            &node,
+            start + HELD_SILENCE - Duration::from_secs(1)
+        ));
+        assert!(is_silent(&node, start + HELD_SILENCE));
+        // A reading later on keeps it.
+        node.last_height = Some(start + HELD_SILENCE);
+        assert!(!is_silent(
+            &node,
+            start + HELD_SILENCE + Duration::from_secs(60)
+        ));
     }
 }
