@@ -24,6 +24,8 @@ pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
 pub const MAIN_LOOP_INTERVAL_SECS: u64 = 20;
 pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
+/// How long a held node rests between two requests for addresses.
+const ASK_AGAIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// The longest message read, in bytes. A full Addr message is 30 KB, and no other message the
 /// crawler uses is longer.
 const MAX_MESSAGE_LEN: usize = 64 * 1024;
@@ -40,6 +42,8 @@ pub struct Crawler {
     pub start_time: Instant,
     /// The user agent the crawler sends in its Version message.
     user_agent: String,
+    /// Keep the connection to a node that let us in, for as long as it does.
+    pub hold: bool,
 }
 
 impl Pea2Pea for Crawler {
@@ -63,6 +67,34 @@ impl Crawler {
             known_network: Default::default(),
             start_time: Instant::now(),
             user_agent,
+            hold: false,
+        }
+    }
+
+    /// Asks every held node for addresses again. Zebra renews its answer every ten minutes.
+    pub async fn ask_held_nodes(&self) {
+        let now = Instant::now();
+        let due: Vec<_> = {
+            let mut nodes = self.known_network.nodes.write();
+            nodes
+                .iter_mut()
+                .filter(|(addr, node)| {
+                    node.answered_dial()
+                        && self.node().is_connected(**addr)
+                        && node.asked_at.max(node.last_version).is_none_or(|at| {
+                            now.saturating_duration_since(at) >= ASK_AGAIN_INTERVAL
+                        })
+                })
+                .map(|(addr, node)| {
+                    node.asked_at = Some(now);
+                    *addr
+                })
+                .collect()
+        };
+        for addr in due {
+            if let Ok(sent) = self.unicast(addr, Message::GetAddr) {
+                let _ = sent.await;
+            }
         }
     }
 
@@ -142,6 +174,9 @@ impl Handshake for Crawler {
         let mut own_version =
             Version::new(conn_addr, own_listening_addr).with_version(NU8_PROTOCOL_VERSION);
         own_version.user_agent = VarStr(self.user_agent.clone());
+        // The crawler serves no blocks, and says so. Zebra then asks other peers for them.
+        own_version.services = 0;
+        own_version.addr_from.services = 0;
         framed_stream.send(Message::Version(own_version)).await?;
 
         // Here should be waiting for remote version message but as some nodes don't send it
@@ -187,7 +222,7 @@ impl Reading for Crawler {
                 // In theory, zero length addr response has no sense but it's not
                 // forbidden by the standard so we should handle it. (that's why there is len == 1
                 // condition preventing address comparision to source when len would be 0).
-                if len > 1 || (len == 1 && addr.addrs[0].addr != source) {
+                if !self.hold && (len > 1 || (len == 1 && addr.addrs[0].addr != source)) {
                     self.node().disconnect(source).await;
                     self.known_network
                         .set_node_state(source, ConnectionState::Disconnected);
@@ -261,6 +296,9 @@ impl Disconnect for Crawler {
     /// Records peers that close the connection before they send their Version message.
     async fn handle_disconnect(&self, addr: SocketAddr) {
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
+            if let Some(at) = known_node.last_version.filter(|_| known_node.answered_dial()) {
+                debug!(parent: self.node().span(), "session {} lasted {}s", addr, at.elapsed().as_secs());
+            }
             if !known_node.answered_dial() {
                 known_node.last_failure = Some("closed before Version".into());
             }

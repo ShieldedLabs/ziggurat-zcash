@@ -103,6 +103,8 @@ pub struct KnownNode {
     pub trial_start: Option<Instant>,
     /// The time of the latest connection attempt.
     pub last_attempt: Option<Instant>,
+    /// When the node was last asked for addresses.
+    pub asked_at: Option<Instant>,
     /// When the latest Version arrived.
     pub last_version: Option<Instant>,
     /// Why the node sent no Version message on the latest attempt.
