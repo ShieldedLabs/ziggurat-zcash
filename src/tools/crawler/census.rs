@@ -1,4 +1,4 @@
-//! Per-node census export (NDJSON.gz) and the NU7 readiness summary.
+//! Per-node census export (NDJSON.gz) and the NU8 readiness summary.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,7 +13,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use flate2::{write::GzEncoder, Compression};
 use serde::Serialize;
 
-use ziggurat_zcash::protocol::message::constants::NU7_PROTOCOL_VERSION;
+use ziggurat_zcash::protocol::message::constants::NU8_PROTOCOL_VERSION;
 
 use crate::network::{Gossip, KnownNode};
 
@@ -278,6 +278,8 @@ struct Funnel<'a> {
     attempted: usize,
     /// TCP connected, and our Version message sent.
     connected: usize,
+    /// Sent their Version message.
+    answered: usize,
     /// Why attempted nodes sent no Version message, most common first.
     failures: Vec<(&'a str, usize)>,
 }
@@ -293,6 +295,7 @@ impl<'a> Funnel<'a> {
         for node in nodes.values().filter(|node| node.connection_attempts > 0) {
             funnel.attempted += 1;
             funnel.connected += node.last_connected.is_some() as usize;
+            funnel.answered += node.protocol_version.is_some() as usize;
 
             if node.protocol_version.is_none() {
                 *failures.entry(no_version_reason(node)).or_default() += 1;
@@ -314,6 +317,9 @@ pub struct Census<'a> {
     records: Vec<CensusRecord<'a>>,
     unanswered: Vec<Unanswered<'a>>,
     funnel: Funnel<'a>,
+    /// Addresses that connected, and that sent a Version, since the crawl started. A snapshot's
+    /// funnel covers its window, so the caller sets these from the whole crawl.
+    since_start: (usize, usize),
     /// Whether gossip was turned away at the total cap. The caller sets it from the network.
     pub gossip_full: bool,
     /// True for a snapshot: the crawler that wrote it is still dialing these nodes.
@@ -336,11 +342,13 @@ impl<'a> Census<'a> {
             .collect();
         unanswered.sort_by_key(|record| (record.ip, record.port));
 
+        let funnel = Funnel::new(nodes);
         Self {
             zcash_tip,
             records,
             unanswered,
-            funnel: Funnel::new(nodes),
+            since_start: (funnel.connected, funnel.answered),
+            funnel,
             gossip_full: false,
             still_running: false,
         }
@@ -369,6 +377,9 @@ struct RunRecord<'a> {
     attempted: usize,
     connected: usize,
     sent_version: usize,
+    /// The two counts above since the crawl started. In a snapshot those cover its window.
+    connected_since_start: usize,
+    sent_version_since_start: usize,
     /// The latest `last_seen` of any node. Far behind `written_at` means the crawl went deaf.
     newest_version: Option<&'a str>,
     tip: Option<i32>,
@@ -396,6 +407,8 @@ impl Census<'_> {
             attempted: self.funnel.attempted,
             connected: self.funnel.connected,
             sent_version: self.records.len(),
+            connected_since_start: self.since_start.0,
+            sent_version_since_start: self.since_start.1,
             newest_version: self.records.iter().map(|r| r.last_seen.as_str()).max(),
             tip: self.zcash_tip,
             still_running: self.still_running,
@@ -419,21 +432,26 @@ impl Census<'_> {
     }
 }
 
-/// The nodes a rolling snapshot covers: every address, except a node whose last Version came
-/// before `since`. A never-answered address stays, since the unanswered file lists those.
-/// Each node keeps the readings taken since `since`.
+/// Every address as the last `window`, from `since` on, shows it. A node whose last Version is
+/// older counts as unanswered, and a connect older than the window is left out.
 pub fn in_window(
     nodes: &HashMap<SocketAddr, KnownNode>,
     since: DateTime<Utc>,
+    window: std::time::Duration,
 ) -> HashMap<SocketAddr, KnownNode> {
+    let now = std::time::Instant::now();
     nodes
         .iter()
-        .filter(|(_, node)| {
-            node.protocol_version.is_none() || node.last_seen.is_some_and(|at| at >= since)
-        })
         .map(|(addr, node)| {
             let mut node = node.clone();
             node.readings.retain(|reading| reading.at >= since);
+            if node.last_seen.is_some_and(|at| at < since) {
+                node.protocol_version = None;
+                node.start_height = None; // so it has no say in the tip
+            }
+            node.last_connected = node
+                .last_connected
+                .filter(|at| now.saturating_duration_since(*at) <= window);
             (*addr, node)
         })
         .collect()
@@ -483,8 +501,10 @@ pub fn write_snapshot(
 ) -> io::Result<PathBuf> {
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let (folder, tmp) = (dir.join(&stamp), dir.join(format!(".{stamp}.tmp")));
-    let nodes = in_window(nodes, since);
+    let whole = Funnel::new(nodes);
+    let nodes = in_window(nodes, since, (now - since).to_std().unwrap_or_default());
     let mut census = Census::new(&nodes, zcash_tip);
+    census.since_start = (whole.connected, whole.answered);
     census.gossip_full = gossip_full;
     census.still_running = true;
     write_gossip(gossip, &tmp, since)?;
@@ -504,19 +524,25 @@ impl fmt::Display for Census<'_> {
             }
         }
 
-        // Implementation -> (version -> node count, NU7 node count).
+        // Implementation -> (version -> node count, NU8 node count).
         let mut implementations: BTreeMap<Implementation, (HashMap<&str, usize>, usize)> =
             BTreeMap::new();
         let mut num_zcash = 0;
-        let mut num_nu7 = 0;
+        let mut num_nu8 = 0;
+        let mut behind: BTreeMap<(&str, u32), usize> = BTreeMap::new();
         for record in self.records.iter().filter(|r| r.chain == Chain::Zcash) {
             let (implementation, version) = implementation(record.user_agent);
-            let nu7 = record.protocol_version >= NU7_PROTOCOL_VERSION;
-            let (versions, impl_nu7) = implementations.entry(implementation).or_default();
+            let nu8 = record.protocol_version >= NU8_PROTOCOL_VERSION;
+            let (versions, impl_nu8) = implementations.entry(implementation).or_default();
             *versions.entry(version).or_default() += 1;
-            *impl_nu7 += nu7 as usize;
+            *impl_nu8 += nu8 as usize;
             num_zcash += 1;
-            num_nu7 += nu7 as usize;
+            num_nu8 += nu8 as usize;
+            if !nu8 {
+                *behind
+                    .entry((record.user_agent, record.protocol_version))
+                    .or_default() += 1;
+            }
         }
 
         writeln!(
@@ -545,15 +571,19 @@ impl fmt::Display for Census<'_> {
         )?;
         writeln!(
             f,
-            "Advertising protocol {NU7_PROTOCOL_VERSION} or higher: {num_nu7} of {num_zcash} ({:.1}%)",
-            percent(num_nu7, num_zcash)
+            "Ready for NU8 (protocol {NU8_PROTOCOL_VERSION} or higher): {num_nu8} of {num_zcash} ({:.1}%)",
+            percent(num_nu8, num_zcash)
         )?;
+        writeln!(f, "Behind NU8: {}", num_zcash - num_nu8)?;
+        for ((user_agent, protocol), count) in &behind {
+            writeln!(f, "  {user_agent} at protocol {protocol}: {count}")?;
+        }
 
-        for (implementation, (versions, impl_nu7)) in &implementations {
+        for (implementation, (versions, impl_nu8)) in &implementations {
             let total: usize = versions.values().sum();
             writeln!(
                 f,
-                "{implementation}: {total} ({impl_nu7} at {NU7_PROTOCOL_VERSION}+)"
+                "{implementation}: {total} ({impl_nu8} at {NU8_PROTOCOL_VERSION}+)"
             )?;
 
             let mut versions: Vec<_> = versions.iter().collect();
@@ -642,7 +672,7 @@ mod tests {
             clock_offset_s: Some(-300),
             last_connected: Some(Instant::now()),
             handshake_time: Some(Duration::from_millis(42)),
-            protocol_version: Some(ProtocolVersion(NU7_PROTOCOL_VERSION)),
+            protocol_version: Some(ProtocolVersion(NU8_PROTOCOL_VERSION)),
             user_agent: Some(VarStr(user_agent.into())),
             start_height: Some(start_height),
             services: Some(1),
@@ -710,7 +740,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
             concat!(
-                r#"{"ip":"192.0.2.1","port":8233,"protocol_version":170190,"#,
+                r#"{"ip":"192.0.2.1","port":8233,"protocol_version":170210,"#,
                 r#""user_agent":"/Zebra:4.1.0/","services":1,"start_height":3500000,"#,
                 r#""relay":true,"first_seen":"2026-10-12T14:00:00Z","#,
                 r#""last_seen":"2026-10-12T14:05:00Z","handshake_ms":42,"chain":"zcash","#,
@@ -736,7 +766,10 @@ mod tests {
             ),
             (
                 "192.0.2.2:8233".parse().unwrap(),
-                node("/Zakura:1.3.1/", 3_500_002),
+                KnownNode {
+                    protocol_version: Some(ProtocolVersion(170_190)),
+                    ..node("/Zakura:1.9.0/", 3_500_002)
+                },
             ),
             (
                 "192.0.2.3:8233".parse().unwrap(),
@@ -772,12 +805,14 @@ mod tests {
              Zcash census (Flux excluded)\n\
              Zcash tip for the height rule: 3500000\n\
              Nodes with a Version message: 4 (3 Zcash, 1 Flux)\n\
-             Advertising protocol 170190 or higher: 3 of 3 (100.0%)\n\
-             Zebra: 2 (2 at 170190+)\n  \
+             Ready for NU8 (protocol 170210 or higher): 2 of 3 (66.7%)\n\
+             Behind NU8: 1\n  \
+             /Zakura:1.9.0/ at protocol 170190: 1\n\
+             Zebra: 2 (2 at 170210+)\n  \
              4.0.0: 1\n  \
              4.1.0: 1\n\
-             Zakura: 1 (1 at 170190+)\n  \
-             1.3.1: 1\n"
+             Zakura: 1 (0 at 170210+)\n  \
+             1.9.0: 1\n"
         );
 
         // The flag overrides the estimate.
@@ -1006,8 +1041,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
-    fn a_rolling_snapshot_keeps_the_nodes_heard_inside_its_window() {
+    fn a_rolling_snapshot_counts_its_window_and_the_whole_crawl() {
         let since = Utc.with_ymd_and_hms(2026, 10, 12, 14, 0, 0).unwrap();
+        let window = Duration::from_secs(9_000);
         let heard = |minutes: i64| KnownNode {
             last_seen: Some(since + chrono::Duration::minutes(minutes)),
             ..node("/Zebra:7.1.0/", 3_500_000)
@@ -1015,15 +1051,56 @@ mod tests {
         let at = |ip: &str| -> SocketAddr { format!("{ip}:8233").parse().unwrap() };
         let nodes = HashMap::from([
             (at("192.0.2.1"), heard(20)),
-            (at("192.0.2.2"), heard(-1)), // its last Version is from before the window
+            (
+                at("192.0.2.2"), // its last Version is from before the window, and it closes on us since
+                KnownNode {
+                    last_failure: Some("closed before Version".into()),
+                    ..heard(-1)
+                },
+            ),
             (at("192.0.2.3"), heard(0)),
-            (at("192.0.2.4"), KnownNode::default()), // never answered: it stays, for the unanswered file
+            (at("192.0.2.4"), KnownNode::default()), // never dialed
+            (
+                at("192.0.2.5"), // took a connection once, before the window
+                KnownNode {
+                    connection_attempts: 9,
+                    last_connected: Instant::now().checked_sub(window * 2),
+                    last_failure: Some("refused".into()),
+                    ..Default::default()
+                },
+            ),
         ]);
 
-        let kept = in_window(&nodes, since);
-        let mut ips: Vec<_> = kept.keys().map(|a| a.ip().to_string()).collect();
-        ips.sort();
-        assert_eq!(ips, ["192.0.2.1", "192.0.2.3", "192.0.2.4"]);
+        let kept = in_window(&nodes, since, window);
+        let census = Census::new(&kept, TIP);
+        let ips: Vec<_> = census.records.iter().map(|r| r.ip.to_string()).collect();
+        assert_eq!(ips, ["192.0.2.1", "192.0.2.3"]);
+        // Every attempted address is in one file or the other.
+        assert_eq!(
+            census.funnel,
+            Funnel {
+                known: 5,
+                attempted: 4,
+                connected: 3,
+                answered: 2,
+                failures: vec![("closed before Version", 1), ("refused", 1)],
+            }
+        );
+        assert_eq!(census.unanswered.len(), 2);
+
+        let dir = std::env::temp_dir().join(format!("window-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let now = since + chrono::Duration::seconds(9_000);
+        let folder =
+            write_snapshot(&nodes, &Gossip::default(), false, TIP, &dir, since, now).unwrap();
+        let run: serde_json::Value =
+            serde_json::from_str(&lines(&folder.join("run-20261012T140000Z.ndjson.gz"))[0])
+                .unwrap();
+        assert_eq!(run["connected"], 3);
+        assert_eq!(run["sent_version"], 2);
+        assert_eq!(run["connected_since_start"], 4);
+        assert_eq!(run["sent_version_since_start"], 3);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1092,7 +1169,11 @@ mod tests {
             reading(0, 3_500_000),
             reading(5, 3_500_010),
         ];
-        let nodes = in_window(&HashMap::from([(addr, heard)]), since);
+        let nodes = in_window(
+            &HashMap::from([(addr, heard)]),
+            since,
+            Duration::from_secs(9_000),
+        );
 
         let line =
             serde_json::to_string(&CensusRecord::new(addr, &nodes[&addr], TIP).unwrap()).unwrap();
