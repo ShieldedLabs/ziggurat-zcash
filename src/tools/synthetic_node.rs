@@ -25,7 +25,10 @@ use tracing::*;
 
 use crate::{
     protocol::{
-        message::{constants::MAX_MESSAGE_LEN, Message, MessageHeader},
+        message::{
+            constants::{MAGIC, MAX_MESSAGE_LEN},
+            Message, MessageHeader,
+        },
         payload::{codec::Codec, Nonce, Version},
     },
     tools::message_filter::{Filter, MessageFilter},
@@ -504,6 +507,9 @@ impl Decoder for MessageCodec {
         };
 
         let header = MessageHeader::decode(&mut bytes)?;
+        if header.magic != MAGIC {
+            return Err(Error::new(ErrorKind::InvalidData, "wrong network magic"));
+        }
         let message = Message::decode(header.command, &mut bytes)?;
 
         Ok(Some(message))
@@ -725,5 +731,24 @@ impl Handshake for InnerNode {
 impl Disconnect for InnerNode {
     async fn handle_disconnect(&self, addr: SocketAddr) {
         self.handshake_infos.lock().remove(&addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_from_another_network_is_refused() {
+        let mut ours = BytesMut::new();
+        MessageCodec::default()
+            .encode(Message::Verack, &mut ours)
+            .unwrap();
+        let mut theirs = ours.clone();
+        theirs[0] ^= 1;
+
+        let decoded = MessageCodec::default().decode(&mut ours).unwrap();
+        assert_matches!(decoded, Some(Message::Verack));
+        assert!(MessageCodec::default().decode(&mut theirs).is_err());
     }
 }
