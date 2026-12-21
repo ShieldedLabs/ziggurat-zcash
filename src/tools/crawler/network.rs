@@ -34,7 +34,7 @@ const MAX_GOSSIP_TOTAL: usize = 500_000;
 const MAX_KNOWN_NODES: usize = 100_000;
 /// Addresses known on one operator's network. The most ports heard for one IP is 63.
 const MAX_KNOWN_PER_OPERATOR: usize = 1_000;
-/// How long a host's port is held without a Version before peers' votes can move it.
+/// How long a port that took a connection is held without a Version before votes can move it.
 const PORT_TRIAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Gossip entries kept from one operator's network: four full sources' worth.
 const MAX_GOSSIP_PER_OPERATOR: usize = 4 * MAX_GOSSIP_PER_SOURCE;
@@ -95,7 +95,7 @@ pub struct KnownNode {
     pub clock_offset_s: Option<i64>,
     /// The node's Version messages, oldest first, up to the newest `READINGS_KEPT`.
     pub readings: Vec<Reading>,
-    /// When the latest trial of this port began: the first dial, or the first after an older
+    /// When the latest trial of this port began: the first connect, or the first after an older
     /// trial ran out.
     pub trial_start: Option<Instant>,
     /// The time of the latest connection attempt.
@@ -132,9 +132,6 @@ impl KnownNode {
         self.last_failure = None;
         // Stamped at the start, so a dial still in flight already holds its host's five minutes.
         self.last_attempt = Some(at);
-        if !self.on_trial(at) {
-            self.trial_start = Some(at);
-        }
     }
 
     /// Whether the port is held at `now`: a trial began, or a Version came, inside `PORT_TRIAL`.
@@ -153,6 +150,9 @@ impl KnownNode {
     pub fn tcp_connected(&mut self, at: Instant) {
         self.connection_failures = 0;
         self.last_connected = Some(at);
+        if !self.on_trial(at) {
+            self.trial_start = Some(at);
+        }
     }
 
     /// Records a Version message that says `theirs` and `height`, and arrived at `ours`.
@@ -238,9 +238,10 @@ pub fn is_public(addr: &SocketAddr) -> bool {
 }
 
 /// The addresses to dial at `now`: one contact per host per `RECONNECT_INTERVAL` from the end
-/// of the last, whatever became of it, and one port per IP. The first dial picks the port that
-/// the most operators name (`named_by`), 8233 in a tie. The crawl holds it for `PORT_TRIAL`, and
-/// for as long after that as it sends Versions. Then the votes decide again. Peers name dozens of ports for some IPs, and trying them all
+/// of the last, whatever became of it, and one port per IP at a time: the one that the most
+/// operators name (`named_by`), 8233 in a tie. A port that takes a connection is held for
+/// `PORT_TRIAL`, and for as long after that as it sends Versions. One that takes none is not,
+/// since the first dial comes when few peers have named the host. Peers name dozens of ports for some IPs, and trying them all
 /// would be a port scan. `order` is the caller's preference, most wanted first.
 pub fn due_politely(
     nodes: &HashMap<SocketAddr, KnownNode>,
@@ -256,12 +257,7 @@ pub fn due_politely(
             .last_connected
             .is_some_and(|at| now.saturating_duration_since(at) < PORT_TRIAL);
         let rank = (
-            // The port in use, then one that connects or was never tried, then a dead one.
-            match node.on_trial(now) {
-                true => 2,
-                false if connects || node.trial_start.is_none() => 1,
-                false => 0,
-            },
+            node.on_trial(now),
             named_by.get(addr).copied().unwrap_or(0),
             connects,
             addr.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT,
@@ -490,7 +486,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_ip_is_dialed_on_one_port_until_that_port_stays_dead_for_a_day() {
+    fn an_ip_is_dialed_on_one_port_at_a_time_and_held_there_once_it_connects() {
         let start = Instant::now();
         let at = |port| SocketAddr::from(([192, 0, 2, 1], port));
         let due = |nodes: &HashMap<SocketAddr, KnownNode>, named: &[(u16, usize)], now| {
@@ -503,38 +499,39 @@ mod tests {
             .map(|port| (at(port), KnownNode::default()))
             .into();
 
-        // The port most hosts name, and 8233 in a tie. One peer can't outvote the rest.
+        // The port most operators name, and 8233 in a tie. One peer can't outvote the rest.
         assert_eq!(due(&nodes, &[(9000, 100), (8233, 1)], start), [9000]);
         assert_eq!(due(&nodes, &[(9000, 2), (8233, 2)], start), [8233]);
 
-        // Once dialed it holds, whatever peers say next, also under the mapped form of the IP.
-        nodes.get_mut(&at(9000)).unwrap().dial_started(start);
+        // The first dial went to the only port named then, and took no connection. Once more
+        // peers name another port, that one is next, after the host has rested.
+        let node = nodes.get_mut(&at(9000)).unwrap();
+        node.dial_started(start);
+        node.connection_failures = 1;
+        let votes = [(9000, 1), (8233, 50)];
+        assert!(due(&nodes, &votes, start + Duration::from_secs(299)).is_empty());
+        let rested = start + RECONNECT_INTERVAL;
+        assert_eq!(due(&nodes, &votes, rested), [8233]);
+        // A dead port is not left for one that fewer name, so a crawl never walks the ports.
+        assert_eq!(due(&nodes, &[(9000, 5), (8233, 1)], rested), [9000]);
+
+        // A connect holds the port, whatever peers say next, also under the mapped form of the IP.
+        nodes.get_mut(&at(9000)).unwrap().tcp_connected(start);
         let mapped = "[::ffff:192.0.2.1]:8233".parse().unwrap();
         nodes.insert(mapped, KnownNode::default());
         let later = start + PORT_TRIAL - Duration::from_secs(1);
-        assert_eq!(due(&nodes, &[(8233, 50)], later), [9000]);
+        assert_eq!(due(&nodes, &votes, later), [9000]);
 
-        // A day without a Version frees it, also when something else answers on that port. One
-        // that connects stays in a tie, since a node with full slots looks the same.
-        let day = start + PORT_TRIAL;
-        assert_eq!(due(&nodes, &[(8233, 50)], day), [8233]);
+        // A day without a Version frees it, though it still connects. In a tie it stays, since a
+        // node with full slots looks the same.
         nodes.get_mut(&at(9000)).unwrap().tcp_connected(later);
         let rested = later + RECONNECT_INTERVAL;
-        assert_eq!(due(&nodes, &[(9000, 1), (8233, 50)], rested), [8233]);
+        assert_eq!(due(&nodes, &votes, rested), [8233]);
         assert_eq!(due(&nodes, &[(9000, 9), (8233, 9)], rested), [9000]);
 
         // A Version holds it for another day.
         nodes.get_mut(&at(9000)).unwrap().last_version = Some(later);
-        assert_eq!(due(&nodes, &[(8233, 50)], rested), [9000]);
-
-        // Once both are dead, a new dial starts a new trial, so votes move it once a day at most.
-        let dead = later + PORT_TRIAL;
-        nodes.get_mut(&at(8233)).unwrap().dial_started(start);
-        nodes.remove(&mapped);
-        assert_eq!(due(&nodes, &[(8233, 9)], dead), [8233]);
-        nodes.get_mut(&at(8233)).unwrap().dial_started(dead);
-        let next = dead + RECONNECT_INTERVAL;
-        assert_eq!(due(&nodes, &[(9000, 50)], next), [8233]);
+        assert_eq!(due(&nodes, &votes, rested), [9000]);
     }
 
     #[test]
