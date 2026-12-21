@@ -82,7 +82,7 @@ impl Crawler {
             known_node.last_attempt = Some(timestamp);
             match &result {
                 Ok(_) => {
-                    known_node.tcp_connected(timestamp);
+                    known_node.tcp_connected(Instant::now());
                     known_node.handshake_time = Some(timestamp.elapsed());
                     // The peer may have closed the connection already.
                     if self.node().is_connected(addr) {
