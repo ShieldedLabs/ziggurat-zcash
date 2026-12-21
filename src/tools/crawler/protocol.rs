@@ -65,8 +65,10 @@ impl Crawler {
 
         let timestamp = Instant::now();
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            known_node.dial_started();
+            known_node.dial_started(timestamp);
         }
+        // A line per dial, so a run at debug level can be checked against the five-minute rule.
+        debug!(parent: self.node().span(), "dial {}", addr);
 
         let result = self.node.connect(addr).await;
 
@@ -193,7 +195,11 @@ impl Reading for Crawler {
             Message::Version(ver) => {
                 // Update source node with information from version.
                 if let Some(known_node) = self.known_network.nodes.write().get_mut(&source) {
-                    known_node.saw_version(ver.timestamp, OffsetDateTime::now_utc());
+                    known_node.saw_version(
+                        ver.timestamp,
+                        OffsetDateTime::now_utc(),
+                        ver.start_height,
+                    );
                     known_node.protocol_version = Some(ver.version);
                     known_node.user_agent = Some(ver.user_agent);
                     known_node.services = Some(ver.services);

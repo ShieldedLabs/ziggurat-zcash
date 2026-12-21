@@ -38,6 +38,19 @@ pub enum ConnectionState {
     Connected,
 }
 
+/// How many readings a node keeps: at one contact per five minutes, about five hours, which
+/// covers the snapshot window.
+// shortcut: a crawl with a longer window loses the oldest readings, raise this with the window.
+pub const READINGS_KEPT: usize = 64;
+
+/// One Version message a node sent: when it arrived, and what it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub at: DateTime<Utc>,
+    pub height: i32,
+    pub clock_offset_s: i64,
+}
+
 /// A node encountered in the network or obtained from one of the peers.
 #[derive(Debug, Default, Clone)]
 pub struct KnownNode {
@@ -70,6 +83,8 @@ pub struct KnownNode {
     pub versions: u32,
     /// The node's clock minus ours, in seconds, at its latest Version.
     pub clock_offset_s: Option<i64>,
+    /// The node's Version messages, oldest first, up to the newest `READINGS_KEPT`.
+    pub readings: Vec<Reading>,
     /// The time of the latest connection attempt.
     pub last_attempt: Option<Instant>,
     /// Why the node sent no Version message on the latest attempt.
@@ -81,13 +96,16 @@ pub struct KnownNode {
 /// Why a node is due for a connection attempt. The crawler tries the classes in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Retry {
+    /// The node sent its Version before. It goes first, so a node we can read is read again
+    /// as soon as its host has rested, and its readings keep coming.
+    Answered,
     /// The node accepted TCP but closed before its Version message, because its inbound
     /// slots were full. A slot can free up at any time, so the crawler retries on every
     /// crawl loop. Zebra does not count these rejected attempts against our IP.
     SlotsFull,
     /// The crawler never tried the address.
     New,
-    /// The node sent its Version before, or the address failed at the TCP level.
+    /// The address failed at the TCP level, whether or not it answered before.
     Later,
 }
 
@@ -95,8 +113,10 @@ impl KnownNode {
     /// A dial is about to start. It clears the reason of an older failure, so the exported
     /// reason is this attempt's. Cleared here, ahead of the connect: a peer that accepts
     /// and closes at once can have its close recorded before the connect call returns.
-    pub fn dial_started(&mut self) {
+    pub fn dial_started(&mut self, at: Instant) {
         self.last_failure = None;
+        // Stamped at the start, so a dial still in flight already holds its host's five minutes.
+        self.last_attempt = Some(at);
     }
 
     /// Records a TCP connect.
@@ -105,10 +125,19 @@ impl KnownNode {
         self.last_connected = Some(at);
     }
 
-    /// Records a Version message that says `theirs` and arrived at `ours`.
-    pub fn saw_version(&mut self, theirs: OffsetDateTime, ours: OffsetDateTime) {
+    /// Records a Version message that says `theirs` and `height`, and arrived at `ours`.
+    pub fn saw_version(&mut self, theirs: OffsetDateTime, ours: OffsetDateTime, height: i32) {
+        let clock_offset_s = (theirs - ours).whole_seconds();
         self.versions += 1;
-        self.clock_offset_s = Some((theirs - ours).whole_seconds());
+        self.clock_offset_s = Some(clock_offset_s);
+        if self.readings.len() == READINGS_KEPT {
+            self.readings.remove(0);
+        }
+        self.readings.push(Reading {
+            at: DateTime::from_timestamp(ours.unix_timestamp(), 0).unwrap_or_default(),
+            height,
+            clock_offset_s,
+        });
     }
 
     /// Returns why the node is due for a connection attempt at `now`, or `None` if it is not due.
@@ -117,10 +146,10 @@ impl KnownNode {
             time.map_or(Duration::MAX, |time| now.saturating_duration_since(time))
         };
 
-        if self.protocol_version.is_some() {
+        if self.protocol_version.is_some() && self.connection_failures == 0 {
             // The window runs from the end of the last session, or its start while none ended.
             let last = self.last_connected.max(self.last_disconnected);
-            (since(last) >= RECONNECT_INTERVAL).then_some(Retry::Later)
+            (since(last) >= RECONNECT_INTERVAL).then_some(Retry::Answered)
         } else if self.last_connected.is_some() && self.connection_failures == 0 {
             Some(Retry::SlotsFull)
         } else if self.connection_attempts == 0 {
@@ -134,6 +163,49 @@ impl KnownNode {
             (since(self.last_attempt) >= backoff).then_some(Retry::Later)
         }
     }
+}
+
+/// What Zebra counts as one peer for its inbound limit: an IPv4 address, or an IPv6 /64.
+pub fn host(addr: &SocketAddr) -> [u8; 16] {
+    match addr.ip().to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        std::net::IpAddr::V6(v6) => {
+            let mut prefix = v6.octets();
+            prefix[8..].fill(0);
+            prefix
+        }
+    }
+}
+
+/// The addresses to dial at `now` for a census from a home connection: one contact per host
+/// per `RECONNECT_INTERVAL`, whatever the port and whatever became of the last dial. `order`
+/// is the caller's preference, most wanted first.
+pub fn due_politely(
+    nodes: &HashMap<SocketAddr, KnownNode>,
+    order: Vec<(Retry, SocketAddr)>,
+    now: Instant,
+) -> Vec<SocketAddr> {
+    let mut latest: HashMap<[u8; 16], Instant> = HashMap::new();
+    for (addr, node) in nodes {
+        for at in [node.last_attempt, node.last_connected]
+            .into_iter()
+            .flatten()
+        {
+            let seen = latest.entry(host(addr)).or_insert(at);
+            *seen = (*seen).max(at);
+        }
+    }
+    let mut taken = std::collections::HashSet::new();
+    order
+        .into_iter()
+        .map(|(_, addr)| addr)
+        .filter(|addr| {
+            let rested = latest
+                .get(&host(addr))
+                .is_none_or(|at| now.saturating_duration_since(*at) >= RECONNECT_INTERVAL);
+            rested && taken.insert(host(addr))
+        })
+        .collect()
 }
 
 /// An address as one node described it.
@@ -270,6 +342,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_polite_crawl_contacts_a_host_once_in_five_minutes_on_any_port() {
+        let now = Instant::now();
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+        let at = |ip: &str, port: u16| SocketAddr::new(ip.parse().unwrap(), port);
+        let (a1, a2, b, v6a, v6b) = (
+            at("192.0.2.1", 8233),
+            at("192.0.2.1", 18233),
+            at("192.0.2.2", 8233),
+            at("2001:db8::1", 8233),
+            at("2001:db8::2", 8233),
+        );
+        let fresh = KnownNode::default;
+        let all = |nodes: &HashMap<SocketAddr, KnownNode>| {
+            let mut order: Vec<_> = nodes.keys().map(|a| (Retry::New, *a)).collect();
+            order.sort_by_key(|(_, a)| *a);
+            due_politely(nodes, order, now)
+        };
+
+        // Two ports of one host, and two addresses of one IPv6 /64: one dial each.
+        let nodes = HashMap::from([
+            (a1, fresh()),
+            (a2, fresh()),
+            (b, fresh()),
+            (v6a, fresh()),
+            (v6b, fresh()),
+        ]);
+        assert_eq!(all(&nodes), vec![a1, b, v6a]);
+
+        // A dial in flight on one port holds the host: dial_started stamps it.
+        let mut dialling = fresh();
+        dialling.dial_started(now - Duration::from_secs(2));
+        let nodes = HashMap::from([(a1, dialling), (a2, fresh()), (b, fresh())]);
+        assert_eq!(all(&nodes), vec![b]);
+
+        // A node with full slots waits like the rest, and is due again at five minutes.
+        let full = |secs| KnownNode {
+            connection_attempts: 1,
+            last_attempt: ago(secs),
+            last_connected: ago(secs),
+            ..Default::default()
+        };
+        assert_eq!(
+            all(&HashMap::from([(a1, full(299)), (a2, fresh())])),
+            vec![]
+        );
+        assert_eq!(
+            all(&HashMap::from([(a1, full(300)), (a2, fresh())])),
+            vec![a1]
+        );
+    }
+
+    #[test]
     fn retry_test() {
         let now = Instant::now();
         let ago = |secs| Some(now - Duration::from_secs(secs));
@@ -290,14 +414,29 @@ mod tests {
             last_connected: ago(RECONNECT_INTERVAL.as_secs()),
             ..handshaken
         };
-        assert_eq!(handshaken.retry(now), Some(Retry::Later));
+        assert_eq!(handshaken.retry(now), Some(Retry::Answered));
         // A long session waits out the window from its end, not its start.
         let long_session = KnownNode {
             last_connected: ago(RECONNECT_INTERVAL.as_secs() + 60),
             last_disconnected: ago(10),
-            ..handshaken
+            ..handshaken.clone()
         };
         assert_eq!(long_session.retry(now), None);
+        // It is read again ahead of every other class, so its readings keep coming.
+        assert!(Retry::Answered < Retry::SlotsFull);
+
+        // A node that answered before and now fails at the TCP level backs off like any failed address.
+        let refusing = KnownNode {
+            connection_failures: 1,
+            last_attempt: ago(59),
+            ..handshaken.clone()
+        };
+        assert_eq!(refusing.retry(now), None);
+        let refusing = KnownNode {
+            last_attempt: ago(60),
+            ..refusing
+        };
+        assert_eq!(refusing.retry(now), Some(Retry::Later));
 
         // A node with full inbound slots is due on every crawl loop.
         let slots_full = KnownNode {
@@ -410,7 +549,7 @@ mod tests {
             last_failure: Some("Connection refused".into()),
             ..Default::default()
         };
-        node.dial_started();
+        node.dial_started(Instant::now());
         assert_eq!(node.last_failure, None);
         // A peer that accepts and closes at once can have its close recorded before the
         // connect call returns. That reason is this attempt's, and stays.
@@ -467,8 +606,28 @@ mod tests {
     fn a_version_records_its_count_and_clock_offset() {
         let at = |secs| OffsetDateTime::from_unix_timestamp(secs).unwrap();
         let mut node = KnownNode::default();
-        node.saw_version(at(1_000), at(1_300));
-        node.saw_version(at(2_000), at(1_990));
+        node.saw_version(at(1_000), at(1_300), 10);
+        node.saw_version(at(2_000), at(1_990), 11);
         assert_eq!((node.versions, node.clock_offset_s), (2, Some(10)));
+    }
+
+    #[test]
+    fn every_version_is_kept_as_a_reading_up_to_the_newest_few() {
+        let at = |secs: i64| OffsetDateTime::from_unix_timestamp(secs).unwrap();
+        let mut node = KnownNode::default();
+        node.saw_version(at(1_000), at(1_300), 10);
+        node.saw_version(at(2_000), at(1_990), 11);
+        let said: Vec<_> = node
+            .readings
+            .iter()
+            .map(|r| (r.at.timestamp(), r.height, r.clock_offset_s))
+            .collect();
+        assert_eq!(said, [(1_300, 10, -300), (1_990, 11, 10)]);
+
+        for height in 12..12 + READINGS_KEPT as i32 {
+            node.saw_version(at(3_000), at(3_000), height);
+        }
+        assert_eq!(node.readings.len(), READINGS_KEPT);
+        assert_eq!(node.readings[0].height, 12);
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::OpenOptions,
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -46,6 +47,9 @@ const SEED_WAIT_LOOP_INTERVAL_MS: u64 = 500;
 const SEED_RESPONSE_TIMEOUT_MS: u64 = 120_000;
 const SUMMARY_LOOP_INTERVAL: u64 = 60;
 const LOG_PATH: &str = "crawler-log.txt";
+/// A silence this long between Versions means the crawl stopped hearing for a while. With
+/// over a hundred nodes answering every five minutes, a healthy crawl never goes this quiet.
+const HEARING_GAP: chrono::Duration = chrono::Duration::minutes(10);
 
 #[derive(Parser)]
 #[clap(author, version, about, long_about = None)]
@@ -85,6 +89,19 @@ struct Args {
     /// If present, crawl for this many seconds, write the census, and exit
     #[clap(long, value_parser)]
     duration_secs: Option<u64>,
+
+    /// For a crawl that keeps running. Every this many seconds,
+    /// write the census of the nodes heard inside the window to its own folder,
+    /// <export-dir>/<UTC>/, with a complete run record. The first one is written once the
+    /// crawl has heard steadily for a whole window. Needs --export-dir.
+    #[clap(long, value_parser, requires = "export_dir")]
+    snapshot_secs: Option<u64>,
+
+    /// The window a snapshot covers, in seconds: a node whose last Version is older is left
+    /// out. A node with full inbound slots answers about one try in 25, so at one try per
+    /// five minutes the default of 2.5 hours holds most of the network.
+    #[clap(long, value_parser, default_value_t = 9_000)]
+    window_secs: u64,
     // TODO
     // #[clap(short, long, value_parser, default_value = "testnet")]
     // network: String,
@@ -209,6 +226,8 @@ async fn main() {
     let export_dir = args.export_dir;
     let zcash_tip = args.zcash_tip;
     let duration_secs = args.duration_secs;
+    let snapshot_every = args.snapshot_secs.map(Duration::from_secs);
+    let window = chrono::Duration::seconds(args.window_secs as i64);
 
     // Create the crawler with the given listener address.
     let crawler = Crawler::new(args.user_agent).await;
@@ -230,6 +249,12 @@ async fn main() {
     crawler.enable_writing().await;
     crawler.enable_disconnect().await;
 
+    // Two seeders can name one node, and that is one contact.
+    let mut seeded = HashSet::new();
+    let seed_addrs: Vec<_> = seed_addrs
+        .into_iter()
+        .filter(|a| seeded.insert(network::host(a)))
+        .collect();
     for addr in &seed_addrs {
         let crawler_clone = crawler.clone();
         let addr = *addr;
@@ -262,6 +287,8 @@ async fn main() {
     let loop_export_dir = export_dir.clone();
     let crawling_loop_task = tokio::spawn(async move {
         let crawler = crawler_clone;
+        let mut last_snapshot = Instant::now();
+        let (mut steady, mut last_heard) = (run_start, None);
         loop {
             info!(parent: crawler.node().span(), "asking peers for their peers (connected to {})", crawler.node().num_connected());
             info!(parent: crawler.node().span(), "known addrs: {}", crawler.known_network.num_nodes());
@@ -305,7 +332,9 @@ async fn main() {
             due.shuffle(&mut rand::thread_rng());
             due.sort_by_key(|(retry, _)| *retry);
 
-            for (_, addr) in due.into_iter().take(NUM_CONN_ATTEMPTS_PERIODIC) {
+            // One contact per host per five minutes.
+            let due = network::due_politely(&crawler.known_network.nodes(), due, now);
+            for addr in due.into_iter().take(NUM_CONN_ATTEMPTS_PERIODIC) {
                 if crawler.should_connect(addr) {
                     let crawler_clone = crawler.clone();
                     tokio::spawn(async move {
@@ -323,6 +352,28 @@ async fn main() {
                 let mut census = Census::new(&nodes, zcash_tip);
                 census.gossip_full = crawler.known_network.gossip_full();
                 write_census(&census, dir, run_start, false);
+
+                let now = Utc::now();
+                let newest = nodes
+                    .values()
+                    .filter_map(|n| n.readings.last())
+                    .map(|r| r.at)
+                    .max();
+                steady = census::heard_steadily_since(steady, last_heard, newest, HEARING_GAP);
+                last_heard = newest.or(last_heard);
+                if snapshot_every.is_some_and(|every| {
+                    census::snapshot_due(now - steady, window, last_snapshot.elapsed(), every)
+                }) {
+                    last_snapshot = Instant::now();
+                    let gossip = crawler.known_network.gossip.read();
+                    let full = crawler.known_network.gossip_full();
+                    let since = now - window;
+                    match census::write_snapshot(&nodes, &gossip, full, zcash_tip, dir, since, now)
+                    {
+                        Ok(folder) => info!("snapshot written to {}", folder.display()),
+                        Err(e) => error!("couldn't write a snapshot to {}: {}", dir.display(), e),
+                    }
+                }
             }
         }
     });
