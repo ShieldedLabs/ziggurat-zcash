@@ -34,6 +34,8 @@ pub struct Heights {
     confirmed: bool,
     /// The operators that replied `Behind` while the first block is unconfirmed. When
     /// `OPERATORS` have, it is likely off the chain, as after a reorg, and everything starts again.
+    /// They stay here after they are let go, which a `Behind` reply causes, and the first `Tip`
+    /// ends the check.
     behind: HashSet<Operator>,
     /// Counts those restarts. A request asked before one can't be read after it.
     pub generation: u32,
@@ -79,7 +81,7 @@ impl Heights {
         with.take(OPERATORS).count() == OPERATORS
     }
 
-    /// Forgets the operators that are no longer held.
+    /// Forgets the blocks shown by operators that are no longer held.
     pub fn keep(&mut self, held: impl Fn(&Operator) -> bool) {
         self.shown.retain(|operator, _| held(operator));
     }

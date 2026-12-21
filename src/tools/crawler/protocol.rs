@@ -41,6 +41,9 @@ pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
 /// How often a held node is asked for addresses, and for its height.
 const ASK_ADDRS_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const ASK_HEIGHT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How long a headers request with no reply stays open, so a late reply is read against the
+/// blocks it answers, before the node is asked again.
+const HEIGHT_REPLY_WAIT: Duration = Duration::from_secs(15 * 60);
 /// A reply this soon after the Version is about the same block, most of the time.
 const VOTE_WINDOW: Duration = Duration::from_secs(5);
 /// The longest message read, in bytes. A full headers reply is 238 KB, and no other message the
@@ -120,8 +123,7 @@ impl Crawler {
                     node.asked_at = Some(now);
                     requests.push((*addr, Message::GetAddr));
                 }
-                let asked = node.asked_height.as_ref().map(|(at, ..)| *at);
-                if !locator.is_empty() && due(asked, ASK_HEIGHT_INTERVAL) {
+                if !locator.is_empty() && height_due(node, now) {
                     requests.extend(ask_height(*addr, node, heights, now, false));
                 }
             }
@@ -158,6 +160,7 @@ impl Crawler {
             .asked_height
             .as_ref()
             .filter(|(.., generation)| *generation == heights.generation)
+            .filter(|_| !node.height_answered)
         else {
             return true;
         };
@@ -165,6 +168,7 @@ impl Crawler {
         let reply = heights.read(operator(&source), headers, locator, counts);
         // Its Version is seconds old, so both numbers are for the same block.
         let first = std::mem::take(&mut node.height_is_fresh) && at.elapsed() < VOTE_WINDOW;
+        node.height_answered = true;
         let height = match reply {
             Reply::Tip(number) => {
                 if let Some(said) = node.start_height.filter(|_| first && counts) {
@@ -244,6 +248,19 @@ impl Crawler {
     }
 }
 
+/// Whether a held node is due a headers request at `now`.
+fn height_due(node: &KnownNode, now: Instant) -> bool {
+    let Some((at, ..)) = &node.asked_height else {
+        return true;
+    };
+    let every = if node.height_answered {
+        ASK_HEIGHT_INTERVAL
+    } else {
+        HEIGHT_REPLY_WAIT
+    };
+    now.saturating_duration_since(*at) >= every
+}
+
 /// The headers request for a node, or `None` while there is no block to ask with. Zebra drops a
 /// peer that asks with a version other than the negotiated one. `after_version` marks the request
 /// sent right after the node's Version, whose reply can vote on the offset.
@@ -261,6 +278,7 @@ fn ask_height(
     }
     let hashes = locator.iter().map(|(_, hash)| *hash).collect();
     node.asked_height = Some((now, locator, heights.generation));
+    node.height_answered = false;
     node.height_is_fresh = after_version;
     let request = LocatorHashes {
         version: ProtocolVersion(theirs.min(NU8_PROTOCOL_VERSION)),
@@ -547,5 +565,31 @@ mod tests {
         // No reply came, and the next request is minutes after the Version.
         assert!(ask_height(addr, &mut node, &heights, Instant::now(), false).is_some());
         assert!(!node.height_is_fresh);
+    }
+
+    #[test]
+    fn a_request_with_no_reply_stays_open_until_the_wait_is_over() {
+        let mut heights = Heights::default();
+        let block = Block::testnet_1().header.double_sha256().unwrap();
+        for operator in 0..3 {
+            heights.shown([operator; 16], block);
+        }
+        let mut node = KnownNode {
+            protocol_version: Some(ProtocolVersion(NU8_PROTOCOL_VERSION)),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        assert!(height_due(&node, start));
+        ask_height(
+            "1.2.3.4:8233".parse().unwrap(),
+            &mut node,
+            &heights,
+            start,
+            false,
+        );
+        assert!(!height_due(&node, start + ASK_HEIGHT_INTERVAL));
+        assert!(height_due(&node, start + HEIGHT_REPLY_WAIT));
+        node.height_answered = true;
+        assert!(height_due(&node, start + ASK_HEIGHT_INTERVAL));
     }
 }

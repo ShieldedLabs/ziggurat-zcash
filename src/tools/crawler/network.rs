@@ -111,6 +111,8 @@ pub struct KnownNode {
     pub asked_at: Option<Instant>,
     /// When the node was last asked for headers, with which blocks, in which generation.
     pub asked_height: Option<(Instant, Locator, u32)>,
+    /// Whether that request has had its reply. Only one reply is read per request.
+    pub height_answered: bool,
     /// Whether the height below comes from the Version of this session, with no reply yet.
     pub height_is_fresh: bool,
     /// When the latest Version arrived.
