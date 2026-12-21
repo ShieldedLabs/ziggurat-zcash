@@ -91,6 +91,8 @@ impl Crawler {
                 }
                 Err(e) => {
                     trace!(parent: self.node().span(), "failed to connect to {}", addr);
+                    // The host rests from here, since a dial can take over a minute to fail.
+                    known_node.last_disconnected = Some(Instant::now());
                     known_node.connection_failures =
                         known_node.connection_failures.saturating_add(1);
                     known_node.last_failure = Some(match e.kind() {
@@ -287,6 +289,21 @@ mod tests {
         };
         assert!(read(MAX_ADDRS_PER_MESSAGE).unwrap().is_some());
         assert!(read(3 * MAX_ADDRS_PER_MESSAGE).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_rests_its_host_from_when_it_ended() {
+        // A port that was free a moment ago, so the dial is refused.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let crawler = Crawler::new("/test/".into()).await;
+        let nodes = &crawler.known_network.nodes;
+        nodes.write().insert(addr, Default::default());
+        assert!(crawler.connect(addr).await.is_err());
+        let node = nodes.read()[&addr].clone();
+        assert!(node.last_disconnected > node.last_attempt);
     }
 
     #[tokio::test]

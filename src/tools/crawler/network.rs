@@ -67,7 +67,7 @@ pub struct KnownNode {
     // The address is omitted, as it's a key in the owning HashMap.
     /// The last time the node was successfully connected to.
     pub last_connected: Option<Instant>,
-    /// The last time a connection to the node ended.
+    /// The last time a connection to the node ended, or a dial to it failed.
     pub last_disconnected: Option<Instant>,
     /// The time it took to complete a connection.
     pub handshake_time: Option<Duration>,
@@ -316,20 +316,14 @@ pub struct KnownNetwork {
     pub gossip: RwLock<Gossip>,
     /// Entries in `gossip`, counted as they are added, so the total cap is one comparison.
     gossip_held: std::sync::atomic::AtomicUsize,
-    /// When an address was last turned away at a total cap, so the run record can say the
-    /// gossip file is cut. The caps are first come, first kept.
+    /// When gossip was last turned away at the total cap, so the run record can say the
+    /// gossip file is cut. The cap is first come, first kept.
     refused_at: RwLock<Option<Instant>>,
 }
 
 impl KnownNetwork {
-    /// Extends the list of known nodes and connections.
+    /// Extends the list of known nodes and connections, up to the caps on known nodes.
     pub fn add_addrs(&self, source: SocketAddr, listening_addrs: &[SocketAddr]) {
-        {
-            let connections = &mut self.connections.write();
-            for addr in listening_addrs {
-                connections.insert(KnownConnection::new(source, *addr));
-            }
-        }
         let mut nodes = self.nodes.write();
         nodes.entry(source).or_default();
         let mut held: HashMap<_, usize> = HashMap::new();
@@ -344,8 +338,12 @@ impl KnownNetwork {
             if nodes.len() < MAX_KNOWN_NODES && *held < MAX_KNOWN_PER_OPERATOR {
                 nodes.entry(*addr).or_default();
                 *held += 1;
-            } else {
-                *self.refused_at.write() = Some(Instant::now());
+            }
+        }
+        let mut connections = self.connections.write();
+        for addr in listening_addrs {
+            if nodes.contains_key(addr) {
+                connections.insert(KnownConnection::new(source, *addr));
             }
         }
     }
@@ -624,7 +622,9 @@ mod tests {
             .collect();
         network.add_addrs(source, &addrs);
         assert_eq!(network.num_nodes(), MAX_KNOWN_NODES);
-        assert!(network.gossip_full());
+        // A refused address leaves no connection behind, and the gossip file is still whole.
+        assert_eq!(network.num_connections(), MAX_KNOWN_NODES - 1);
+        assert!(!network.gossip_full());
 
         // One IPv6 /48, and one IPv4 address with many ports, hold a small share each.
         let network = KnownNetwork::default();
