@@ -241,8 +241,8 @@ pub fn is_public(addr: &SocketAddr) -> bool {
 }
 
 /// The addresses to dial at `now`: one contact per host per `RECONNECT_INTERVAL` from the end
-/// of the last, whatever became of it, and one port per IP at a time: the one that the most
-/// operators name (`named_by`), 8233 in a tie. A port that takes a connection is held for
+/// of the last, whatever became of it, and one port per IP at a time: 8233 first when a peer
+/// names it, then the one that the most operators name (`named_by`). A port that takes a connection is held for
 /// `PORT_TRIAL`, and for as long after that as it sends Versions. One that takes none is not,
 /// since the first dial comes when few peers have named the host. A host is dialed on at most
 /// `MAX_PORTS_PER_TRIAL` ports inside `PORT_TRIAL`. Peers name dozens of ports for some IPs, and trying them all
@@ -266,16 +266,19 @@ pub fn due_politely(
         // A port that connects without a Version can be a node with full slots, or no node.
         let connects = node.last_connected.is_some_and(recent);
         let ip = addr.ip().to_canonical();
-        let may_dial = node.last_attempt.is_some_and(recent)
+        let dialed = node.last_attempt.is_some_and(recent);
+        let default_port = addr.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT;
+        let may_dial = dialed
             || tried
                 .get(&ip)
                 .is_none_or(|ports| *ports < MAX_PORTS_PER_TRIAL);
         let rank = (
             node.on_trial(now),
             may_dial,
+            default_port && !dialed,
             named_by.get(addr).copied().unwrap_or(0),
             connects,
-            addr.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT,
+            default_port,
             Reverse(addr.port()),
         );
         let best = ports.entry(ip).or_insert(rank);
@@ -514,9 +517,13 @@ mod tests {
             .map(|port| (at(port), KnownNode::default()))
             .into();
 
-        // The port most operators name, and 8233 in a tie. One peer can't outvote the rest.
-        assert_eq!(due(&nodes, &[(9000, 100), (8233, 1)], start), [9000]);
-        assert_eq!(due(&nodes, &[(9000, 2), (8233, 2)], start), [8233]);
+        // 8233 gets the first dial. When nothing listens there, the port most operators name is
+        // next, so one false name for 8233 costs a node five minutes.
+        assert_eq!(due(&nodes, &[(9000, 100), (8233, 1)], start), [8233]);
+        nodes.get_mut(&at(8233)).unwrap().dial_started(start);
+        let rested = start + RECONNECT_INTERVAL;
+        assert_eq!(due(&nodes, &[(9000, 100), (8233, 1)], rested), [9000]);
+        nodes.insert(at(8233), KnownNode::default());
 
         // The first dial went to the only port named then, and took no connection. Once more
         // peers name another port, that one is next, after the host has rested.
@@ -528,6 +535,7 @@ mod tests {
         let rested = start + RECONNECT_INTERVAL;
         assert_eq!(due(&nodes, &votes, rested), [8233]);
         // A dead port is not left for one that fewer name, so a crawl never walks the ports.
+        nodes.get_mut(&at(8233)).unwrap().dial_started(start);
         assert_eq!(due(&nodes, &[(9000, 5), (8233, 1)], rested), [9000]);
 
         // A fourth port waits until one of the three tried has rested for a day.
@@ -548,11 +556,13 @@ mod tests {
         let later = start + PORT_TRIAL - Duration::from_secs(1);
         assert_eq!(due(&nodes, &votes, later), [9000]);
 
-        // A day without a Version frees it, though it still connects. In a tie it stays, since a
-        // node with full slots looks the same.
+        // A day without a Version frees it, though it still connects. 8233 gets a dial again, and
+        // then a tie keeps the port that connects, since a node with full slots looks the same.
         nodes.get_mut(&at(9000)).unwrap().tcp_connected(later);
         let rested = later + RECONNECT_INTERVAL;
         assert_eq!(due(&nodes, &votes, rested), [8233]);
+        nodes.remove(&mapped);
+        nodes.get_mut(&at(8233)).unwrap().dial_started(later);
         assert_eq!(due(&nodes, &[(9000, 9), (8233, 9)], rested), [9000]);
 
         // A Version holds it for another day.
