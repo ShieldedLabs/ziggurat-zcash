@@ -8,7 +8,8 @@ After=network-online.target
 ExecStart=/usr/local/bin/crawler \
   --seed-addrs dnsseed.z.cash mainnet.seeder.shieldedinfra.net mainnet.seeder.zfnd.org \
   --export-dir /var/lib/zcash-crawler/census \
-  --snapshot-secs 1800
+  --snapshot-secs 1800 \
+  --hold
 Environment=RUST_LOG=warn,crawler=info
 WorkingDirectory=/var/lib/zcash-crawler
 

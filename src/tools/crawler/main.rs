@@ -38,6 +38,11 @@ use crate::{
 };
 
 mod census;
+/// The mempool listener's reading of a headers reply. Its tip polling stays unused here.
+#[allow(dead_code)]
+#[path = "../mempool/chain.rs"]
+mod chain;
+mod heights;
 mod metrics;
 mod network;
 mod protocol;
@@ -97,6 +102,11 @@ struct Args {
     /// contact per host per five minutes. Needs --export-dir.
     #[clap(long, value_parser, requires = "export_dir")]
     snapshot_secs: Option<u64>,
+
+    /// Stay connected to every node that lets us in, and read its height every five minutes. It
+    /// takes one of the node's inbound slots for as long as it lasts.
+    #[clap(long)]
+    hold: bool,
 
     /// The window a snapshot covers, in seconds: a node whose last Version is older is left
     /// out. A node with full inbound slots answers about one try in 25, so at one try per
@@ -235,7 +245,8 @@ async fn main() {
     let window = chrono::Duration::seconds(args.window_secs as i64);
 
     // Create the crawler with the given listener address.
-    let crawler = Crawler::new(args.user_agent).await;
+    let mut crawler = Crawler::new(args.user_agent).await;
+    crawler.hold = args.hold;
 
     let mut network_metrics = NetworkMetrics::default();
     let summary_snapshot = Arc::new(Mutex::new(NetworkSummary::default()));
@@ -304,7 +315,9 @@ async fn main() {
                 .nodes()
                 .into_iter()
                 .filter(|(_, node)| {
-                    if node.state == ConnectionState::Connected {
+                    if crawler.hold && node.is_held() {
+                        false
+                    } else if node.state == ConnectionState::Connected {
                         if let Some(i) = node.last_connected {
                             i.elapsed().as_secs() >= MAX_WAIT_FOR_ADDR_SECS
                         } else {
@@ -356,9 +369,16 @@ async fn main() {
             }
 
             sleep(crawl_interval).await;
+            if crawler.hold {
+                crawler.read_held_nodes().await;
+            }
             if snapshot_every.is_some() {
                 let window = window.to_std().unwrap_or_default();
-                crawler.known_network.forget_unnamed(Instant::now(), window);
+                crawler.known_network.forget_unnamed(
+                    Instant::now(),
+                    window,
+                    &crawler.held_once_named(),
+                );
             }
 
             if let Some(dir) = &loop_export_dir {

@@ -2,6 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
 
@@ -11,7 +12,11 @@ use time::OffsetDateTime;
 use ziggurat_core_crawler::connection::KnownConnection;
 use ziggurat_zcash::protocol::payload::{addr::NetworkAddr, ProtocolVersion, VarStr};
 
-use crate::metrics::ZCASH_P2P_DEFAULT_MAINNET_PORT;
+use crate::{
+    census::{self, classify_chain},
+    chain::Locator,
+    metrics::ZCASH_P2P_DEFAULT_MAINNET_PORT,
+};
 
 /// The elapsed time before a connection should be regarded as inactive.
 pub const LAST_SEEN_CUTOFF: u64 = 10 * 60;
@@ -103,6 +108,20 @@ pub struct KnownNode {
     pub trial_start: Option<Instant>,
     /// The time of the latest connection attempt.
     pub last_attempt: Option<Instant>,
+    /// When the node was last asked for addresses.
+    pub asked_at: Option<Instant>,
+    /// When the node was last asked for headers, with which blocks, in which generation.
+    pub asked_height: Option<(Instant, Locator, u32)>,
+    /// Whether that request has had its reply. Only one reply is read per request.
+    pub height_answered: bool,
+    /// Set while a headers request is open, so the reply may pass the small message limit once.
+    pub big_reply: Arc<AtomicBool>,
+    /// Whether `--hold` let the node stay at its latest Version. Cleared when it disconnects.
+    pub held: bool,
+    /// When a held node's height was last read.
+    pub last_height: Option<Instant>,
+    /// Whether the height below comes from the Version of this session, with no reply yet.
+    pub height_is_fresh: bool,
     /// When the latest Version arrived.
     pub last_version: Option<Instant>,
     /// Why the node sent no Version message on the latest attempt.
@@ -137,11 +156,26 @@ impl KnownNode {
         self.last_attempt = Some(at);
     }
 
-    /// Whether the port is held at `now`: a trial began, or a Version came, inside `PORT_TRIAL`.
+    /// Whether the port is held at `now`: a trial began, or a Version or a held node's height
+    /// came, inside `PORT_TRIAL`.
     fn on_trial(&self, now: Instant) -> bool {
         self.trial_start
             .max(self.last_version)
+            .max(self.last_height)
             .is_some_and(|at| now.saturating_duration_since(at) < PORT_TRIAL)
+    }
+
+    /// Whether `--hold` keeps the node: it was let stay at its Version, and no dial has come since.
+    pub fn is_held(&self) -> bool {
+        self.held && self.answered_dial()
+    }
+
+    /// Whether the blocks the node shows, and its Version height, count toward our blocks and
+    /// votes. A Flux node can pass as zcashd, so only Zebra and Zakura count.
+    pub fn shapes_heights(&self) -> bool {
+        self.user_agent
+            .as_ref()
+            .is_some_and(|agent| census::is_zebra_or_zakura(&agent.0))
     }
 
     /// Whether the latest dial has brought a Version.
@@ -164,14 +198,31 @@ impl KnownNode {
         self.versions += 1;
         self.last_version = Some(Instant::now());
         self.clock_offset_s = Some(clock_offset_s);
-        if self.readings.len() == READINGS_KEPT {
-            self.readings.remove(0);
-        }
-        self.readings.push(Reading {
+        self.keep_reading(Reading {
             at: DateTime::from_timestamp(ours.unix_timestamp(), 0).unwrap_or_default(),
             height,
             clock_offset_s,
         });
+    }
+
+    /// A held node was read again at `ours`, and is at `height`.
+    pub fn saw_height(&mut self, height: i32, ours: DateTime<Utc>) {
+        self.start_height = Some(height);
+        self.last_seen = Some(ours);
+        self.last_connected = Some(Instant::now());
+        self.last_height = Some(Instant::now());
+        self.keep_reading(Reading {
+            at: ours,
+            height,
+            clock_offset_s: self.clock_offset_s.unwrap_or_default(),
+        });
+    }
+
+    fn keep_reading(&mut self, reading: Reading) {
+        if self.readings.len() == READINGS_KEPT {
+            self.readings.remove(0);
+        }
+        self.readings.push(reading);
     }
 
     /// Returns why the node is due for a connection attempt at `now`, or `None` if it is not due.
@@ -213,7 +264,36 @@ pub fn host(addr: &SocketAddr) -> [u8; 16] {
 
 /// The network one operator is likely to hold: an IPv4 address, or an IPv6 /48. A /48 is 65,536
 /// hosts to Zebra, so a vote or a limit per host would give its operator that many.
-fn operator(addr: &SocketAddr) -> [u8; 16] {
+/// The most nodes `--hold` keeps in one operator's network, and in all. The rest of the
+/// crawler's 1,200 connections stay free for dials.
+pub const MAX_HELD_PER_OPERATOR: usize = 8;
+pub const MAX_HELD: usize = 1_000;
+
+/// Whether `--hold` may keep `addr`, which just sent its Version: its port and user agent put it
+/// on the Zcash chain, so the blocks it shows can count, and the caps leave room.
+pub fn may_hold(nodes: &HashMap<SocketAddr, KnownNode>, addr: &SocketAddr) -> bool {
+    let Some(node) = nodes.get(addr) else {
+        return false;
+    };
+    let user_agent = node
+        .user_agent
+        .as_ref()
+        .map_or("", |agent| agent.0.as_str());
+    if classify_chain(addr.port(), user_agent, 0, None) != census::Chain::Zcash {
+        return false;
+    }
+    let held = nodes
+        .iter()
+        .filter(|(other, n)| *other != addr && n.is_held());
+    let (mut all, mut same) = (0, 0);
+    for (other, _) in held {
+        all += 1;
+        same += usize::from(operator(other) == operator(addr));
+    }
+    all < MAX_HELD && same < MAX_HELD_PER_OPERATOR
+}
+
+pub fn operator(addr: &SocketAddr) -> [u8; 16] {
     let mut net = host(addr);
     if addr.ip().to_canonical().is_ipv6() {
         net[6..].fill(0);
@@ -381,14 +461,18 @@ impl KnownNetwork {
 
     /// Drops what nobody has said for a whole `window`, so a crawl can run for weeks: the
     /// gossip, and each address that is no longer named and took no connection in the window.
-    /// One contacted in the last five minutes stays, since its host is still resting.
-    pub fn forget_unnamed(&self, now: Instant, window: Duration) {
+    /// One contacted in the last five minutes stays, since its host is still resting. The gossip of
+    /// `held` stays too.
+    pub fn forget_unnamed(&self, now: Instant, window: Duration, held: &HashSet<SocketAddr>) {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = |at: Instant, within| now.saturating_duration_since(at) <= within;
         self.dials.write().retain(|_, at| recent(*at, PORT_TRIAL));
         let mut gossip = self.gossip.write();
-        gossip.retain(|_, known| {
-            known.retain(|_, said| recent(said.named_at, window));
+        // `held` named theirs once, so it stays while they are held.
+        gossip.retain(|source, known| {
+            if !held.contains(source) {
+                known.retain(|_, said| recent(said.named_at, window));
+            }
             !known.is_empty()
         });
         self.gossip_held
@@ -511,6 +595,67 @@ mod tests {
     fn dials(nodes: &HashMap<SocketAddr, KnownNode>) -> HashMap<SocketAddr, Instant> {
         let dialed = |(addr, node): (&SocketAddr, &KnownNode)| Some((*addr, node.last_attempt?));
         nodes.iter().filter_map(dialed).collect()
+    }
+
+    #[test]
+    fn only_zcash_nodes_are_held_up_to_the_caps() {
+        let zebra = KnownNode {
+            last_version: Some(Instant::now()),
+            user_agent: Some(VarStr("/Zebra:8.0.1/".into())),
+            ..Default::default()
+        };
+        let one = |addr: SocketAddr, node: &KnownNode| HashMap::from([(addr, node.clone())]);
+        let v4 = |last, port| SocketAddr::from(([192, 0, 2, last], port));
+        assert!(may_hold(&one(v4(1, 8233), &zebra), &v4(1, 8233)));
+        assert!(!may_hold(&one(v4(1, 16125), &zebra), &v4(1, 16125)));
+        let flux = KnownNode {
+            user_agent: Some(VarStr("/MagicBean:9.0.6(FLUX)/".into())),
+            ..zebra.clone()
+        };
+        assert!(!may_hold(&one(v4(1, 8233), &flux), &v4(1, 8233)));
+
+        // One /48 with many /64s gets MAX_HELD_PER_OPERATOR, and another /48 still gets a seat.
+        let v6 =
+            |net: u16, host: u16| SocketAddr::from(([0x2001, 0xdb8, net, host, 0, 0, 0, 1], 8233));
+        let held = KnownNode {
+            held: true,
+            ..zebra.clone()
+        };
+        let mut nodes: HashMap<_, _> = (0..MAX_HELD_PER_OPERATOR as u16)
+            .map(|host| (v6(1, host), held.clone()))
+            .collect();
+        nodes.insert(v6(1, 999), zebra.clone());
+        nodes.insert(v6(2, 0), zebra.clone());
+        assert!(!may_hold(&nodes, &v6(1, 999)));
+        assert!(may_hold(&nodes, &v6(2, 0)));
+        // A held node that has been dialed again no longer takes a seat.
+        nodes.get_mut(&v6(1, 0)).unwrap().last_attempt =
+            Some(Instant::now() + Duration::from_millis(1));
+        assert!(may_hold(&nodes, &v6(1, 999)));
+    }
+
+    #[test]
+    fn a_held_node_keeps_its_port_and_its_gossip_while_it_is_read() {
+        let start = Instant::now();
+        let node = KnownNode {
+            trial_start: Some(start),
+            last_height: Some(start + PORT_TRIAL),
+            ..Default::default()
+        };
+        assert!(node.on_trial(start + PORT_TRIAL + Duration::from_secs(60)));
+
+        let network = KnownNetwork::default();
+        let (peer, named) = (
+            SocketAddr::from(([192, 0, 2, 1], 8233)),
+            SocketAddr::from(([192, 0, 2, 2], 8233)),
+        );
+        network.add_gossip(peer, &[NetworkAddr::new(named)]);
+        network.add_addrs(peer, &[named]);
+        let window = Duration::from_secs(9_000);
+        network.forget_unnamed(start + 2 * window, window, &HashSet::from([peer]));
+        assert!(network.nodes().contains_key(&named));
+        network.forget_unnamed(start + 2 * window, window, &HashSet::new());
+        assert!(!network.nodes().contains_key(&named));
     }
 
     #[test]
@@ -654,21 +799,21 @@ mod tests {
             nodes.get_mut(&resting).unwrap().dial_started(later);
         }
 
-        network.forget_unnamed(start + window, window);
+        network.forget_unnamed(start + window, window, &HashSet::new());
         assert_eq!((network.num_nodes(), network.gossip.read().len()), (3, 1));
 
         // A node that took a connection stays, and so does one whose host is still resting.
         let connected = later - Duration::from_secs(600);
         network.nodes.write().get_mut(&peer).unwrap().last_connected = Some(connected);
-        network.forget_unnamed(later, window);
+        network.forget_unnamed(later, window, &HashSet::new());
         let nodes = network.nodes();
         assert!(nodes.contains_key(&peer) && nodes.contains_key(&resting));
         assert!(!nodes.contains_key(&named));
         assert!(network.gossip.read().is_empty());
-        network.forget_unnamed(connected + window, window);
+        network.forget_unnamed(connected + window, window, &HashSet::new());
         assert_eq!(network.num_nodes(), 1);
         // One that has taken none for a window goes too, or a crawl of weeks would fill up.
-        network.forget_unnamed(later + window, window);
+        network.forget_unnamed(later + window, window, &HashSet::new());
         assert_eq!(network.num_nodes(), 0);
     }
 
