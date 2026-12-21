@@ -38,6 +38,11 @@ use crate::{
 };
 
 mod census;
+/// The mempool listener's reading of a headers reply. Its tip polling stays unused here.
+#[allow(dead_code)]
+#[path = "../mempool/chain.rs"]
+mod chain;
+mod heights;
 mod metrics;
 mod network;
 mod protocol;
@@ -98,7 +103,8 @@ struct Args {
     #[clap(long, value_parser, requires = "export_dir")]
     snapshot_secs: Option<u64>,
 
-    /// Trial: stay connected to every node that lets us in.
+    /// Stay connected to every node that lets us in, and read its height every five minutes. It
+    /// takes one of the node's inbound slots for as long as it lasts.
     #[clap(long)]
     hold: bool,
 
@@ -308,8 +314,8 @@ async fn main() {
                 .known_network
                 .nodes()
                 .into_iter()
-                .filter(|(_, node)| {
-                    if crawler.hold && node.answered_dial() {
+                .filter(|(addr, node)| {
+                    if crawler.hold && node.holdable(addr) {
                         false
                     } else if node.state == ConnectionState::Connected {
                         if let Some(i) = node.last_connected {
@@ -364,7 +370,7 @@ async fn main() {
 
             sleep(crawl_interval).await;
             if crawler.hold {
-                crawler.ask_held_nodes().await;
+                crawler.read_held_nodes().await;
             }
             if snapshot_every.is_some() {
                 let window = window.to_std().unwrap_or_default();

@@ -45,11 +45,7 @@ pub fn classify_chain(
     start_height: i32,
     zcash_tip: Option<i32>,
 ) -> Chain {
-    let zebra_or_zakura = matches!(
-        implementation(user_agent).0,
-        Implementation::Zebra | Implementation::Zakura
-    );
-    let far_from_tip = !zebra_or_zakura
+    let far_from_tip = !is_zebra_or_zakura(user_agent)
         && zcash_tip.is_some_and(|tip| start_height.abs_diff(tip) > TIP_TOLERANCE_BLOCKS);
 
     if port == FLUX_P2P_PORT || user_agent.to_lowercase().contains("flux") || far_from_tip {
@@ -83,6 +79,14 @@ impl fmt::Display for Implementation {
 /// A peer's text made safe to print: on one line, and short. It can say anything.
 fn printable(text: &str) -> String {
     text.chars().take(80).flat_map(char::escape_debug).collect()
+}
+
+/// Zebra and Zakura run only on Zcash. Flux forked zcashd, so a zcashd user agent says less.
+pub fn is_zebra_or_zakura(user_agent: &str) -> bool {
+    matches!(
+        implementation(user_agent).0,
+        Implementation::Zebra | Implementation::Zakura
+    )
 }
 
 /// Splits a user agent such as "/Zebra:4.1.0/" into its implementation and version.

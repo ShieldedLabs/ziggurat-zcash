@@ -11,7 +11,11 @@ use time::OffsetDateTime;
 use ziggurat_core_crawler::connection::KnownConnection;
 use ziggurat_zcash::protocol::payload::{addr::NetworkAddr, ProtocolVersion, VarStr};
 
-use crate::metrics::ZCASH_P2P_DEFAULT_MAINNET_PORT;
+use crate::{
+    census::{self, classify_chain},
+    chain::Locator,
+    metrics::ZCASH_P2P_DEFAULT_MAINNET_PORT,
+};
 
 /// The elapsed time before a connection should be regarded as inactive.
 pub const LAST_SEEN_CUTOFF: u64 = 10 * 60;
@@ -105,6 +109,10 @@ pub struct KnownNode {
     pub last_attempt: Option<Instant>,
     /// When the node was last asked for addresses.
     pub asked_at: Option<Instant>,
+    /// When the node was last asked for headers, with which blocks, in which generation.
+    pub asked_height: Option<(Instant, Locator, u32)>,
+    /// Whether the height below comes from the Version of this session, with no reply yet.
+    pub height_is_fresh: bool,
     /// When the latest Version arrived.
     pub last_version: Option<Instant>,
     /// Why the node sent no Version message on the latest attempt.
@@ -146,6 +154,25 @@ impl KnownNode {
             .is_some_and(|at| now.saturating_duration_since(at) < PORT_TRIAL)
     }
 
+    /// Whether `--hold` keeps the node: its latest dial brought a Version, and its port and user
+    /// agent put it on the Zcash chain, so the blocks it shows can count.
+    pub fn holdable(&self, addr: &SocketAddr) -> bool {
+        let user_agent = self
+            .user_agent
+            .as_ref()
+            .map_or("", |agent| agent.0.as_str());
+        self.answered_dial()
+            && classify_chain(addr.port(), user_agent, 0, None) == census::Chain::Zcash
+    }
+
+    /// Whether the blocks the node shows, and its Version height, count toward our blocks and
+    /// votes. A Flux node can pass as zcashd, so only Zebra and Zakura count.
+    pub fn shapes_heights(&self) -> bool {
+        self.user_agent
+            .as_ref()
+            .is_some_and(|agent| census::is_zebra_or_zakura(&agent.0))
+    }
+
     /// Whether the latest dial has brought a Version.
     pub fn answered_dial(&self) -> bool {
         self.last_version.is_some() && self.last_version >= self.last_attempt
@@ -166,14 +193,30 @@ impl KnownNode {
         self.versions += 1;
         self.last_version = Some(Instant::now());
         self.clock_offset_s = Some(clock_offset_s);
-        if self.readings.len() == READINGS_KEPT {
-            self.readings.remove(0);
-        }
-        self.readings.push(Reading {
+        self.keep_reading(Reading {
             at: DateTime::from_timestamp(ours.unix_timestamp(), 0).unwrap_or_default(),
             height,
             clock_offset_s,
         });
+    }
+
+    /// A held node was read again at `ours`, and is at `height`.
+    pub fn saw_height(&mut self, height: i32, ours: DateTime<Utc>) {
+        self.start_height = Some(height);
+        self.last_seen = Some(ours);
+        self.last_connected = Some(Instant::now());
+        self.keep_reading(Reading {
+            at: ours,
+            height,
+            clock_offset_s: self.clock_offset_s.unwrap_or_default(),
+        });
+    }
+
+    fn keep_reading(&mut self, reading: Reading) {
+        if self.readings.len() == READINGS_KEPT {
+            self.readings.remove(0);
+        }
+        self.readings.push(reading);
     }
 
     /// Returns why the node is due for a connection attempt at `now`, or `None` if it is not due.
@@ -215,7 +258,7 @@ pub fn host(addr: &SocketAddr) -> [u8; 16] {
 
 /// The network one operator is likely to hold: an IPv4 address, or an IPv6 /48. A /48 is 65,536
 /// hosts to Zebra, so a vote or a limit per host would give its operator that many.
-fn operator(addr: &SocketAddr) -> [u8; 16] {
+pub fn operator(addr: &SocketAddr) -> [u8; 16] {
     let mut net = host(addr);
     if addr.ip().to_canonical().is_ipv6() {
         net[6..].fill(0);
@@ -513,6 +556,28 @@ mod tests {
     fn dials(nodes: &HashMap<SocketAddr, KnownNode>) -> HashMap<SocketAddr, Instant> {
         let dialed = |(addr, node): (&SocketAddr, &KnownNode)| Some((*addr, node.last_attempt?));
         nodes.iter().filter_map(dialed).collect()
+    }
+
+    #[test]
+    fn only_a_zcash_node_that_answered_is_held() {
+        let zebra = KnownNode {
+            last_version: Some(Instant::now()),
+            user_agent: Some(VarStr("/Zebra:8.0.1/".into())),
+            ..Default::default()
+        };
+        let addr = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        assert!(zebra.holdable(&addr(8233)));
+        assert!(!zebra.holdable(&addr(census::FLUX_P2P_PORT)));
+        let flux = KnownNode {
+            user_agent: Some(VarStr("/MagicBean:9.0.6(FLUX)/".into())),
+            ..zebra.clone()
+        };
+        assert!(!flux.holdable(&addr(8233)));
+        let redialed = KnownNode {
+            last_attempt: Some(Instant::now() + Duration::from_millis(1)),
+            ..zebra
+        };
+        assert!(!redialed.holdable(&addr(8233)));
     }
 
     #[test]

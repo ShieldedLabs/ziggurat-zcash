@@ -1,7 +1,14 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use chrono::Utc;
 use futures_util::SinkExt;
+use parking_lot::Mutex;
 use pea2pea::{
     protocols::{Disconnect, Handshake, Reading, Writing},
     Config, Connection, ConnectionSide, Node as Pea2PeaNode, Pea2Pea,
@@ -12,23 +19,33 @@ use tracing::*;
 use ziggurat_zcash::{
     protocol::{
         message::{constants::NU8_PROTOCOL_VERSION, Message},
-        payload::{block::Headers, Addr, VarStr, Version},
+        payload::{
+            block::{Header, Headers, LocatorHashes},
+            inv::InvHash,
+            Addr, Hash, ProtocolVersion, VarStr, Version,
+        },
     },
     tools::synthetic_node::MessageCodec,
 };
 
 use super::network::KnownNetwork;
-use crate::network::{is_public, ConnectionState};
+use crate::{
+    heights::{Heights, Reply},
+    network::{is_public, operator, ConnectionState, KnownNode},
+};
 
 pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
 pub const MAIN_LOOP_INTERVAL_SECS: u64 = 20;
 pub const MAX_WAIT_FOR_ADDR_SECS: u64 = 3 * 60;
-/// How long a held node rests between two requests for addresses.
-const ASK_AGAIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// The longest message read, in bytes. A full Addr message is 30 KB, and no other message the
+/// How often a held node is asked for addresses, and for its height.
+const ASK_ADDRS_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const ASK_HEIGHT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// A reply this soon after the Version is about the same block, most of the time.
+const VOTE_WINDOW: Duration = Duration::from_secs(5);
+/// The longest message read, in bytes. A full headers reply is 238 KB, and no other message the
 /// crawler uses is longer.
-const MAX_MESSAGE_LEN: usize = 64 * 1024;
+const MAX_MESSAGE_LEN: usize = 256 * 1024;
 /// The characters kept of a node's user agent, which the node can make as long as a message.
 const MAX_USER_AGENT_CHARS: usize = 256;
 /// The protocol's limit on the addresses in one Addr message.
@@ -44,6 +61,7 @@ pub struct Crawler {
     user_agent: String,
     /// Keep the connection to a node that let us in, for as long as it does.
     pub hold: bool,
+    heights: Arc<Mutex<Heights>>,
 }
 
 impl Pea2Pea for Crawler {
@@ -68,34 +86,99 @@ impl Crawler {
             start_time: Instant::now(),
             user_agent,
             hold: false,
+            heights: Default::default(),
         }
     }
 
-    /// Asks every held node for addresses again. Zebra renews its answer every ten minutes.
-    pub async fn ask_held_nodes(&self) {
+    /// Asks each held node for its height, and now and then for addresses. Zebra renews its
+    /// address answer every ten minutes.
+    pub async fn read_held_nodes(&self) {
         let now = Instant::now();
-        let due: Vec<_> = {
-            let mut nodes = self.known_network.nodes.write();
-            nodes
-                .iter_mut()
-                .filter(|(addr, node)| {
-                    node.answered_dial()
-                        && self.node().is_connected(**addr)
-                        && node.asked_at.max(node.last_version).is_none_or(|at| {
-                            now.saturating_duration_since(at) >= ASK_AGAIN_INTERVAL
-                        })
-                })
-                .map(|(addr, node)| {
-                    node.asked_at = Some(now);
-                    *addr
-                })
-                .collect()
+        let due = |last: Option<Instant>, every| {
+            last.is_none_or(|at| now.saturating_duration_since(at) >= every)
         };
-        for addr in due {
-            if let Ok(sent) = self.unicast(addr, Message::GetAddr) {
-                let _ = sent.await;
+        let mut requests = Vec::new();
+        {
+            let mut heights = self.heights.lock();
+            let mut nodes = self.known_network.nodes.write();
+            let held = |addr: &SocketAddr| self.node().is_connected(*addr);
+            let operators: HashSet<_> = nodes
+                .iter()
+                .filter(|(addr, node)| node.holdable(addr) && held(addr))
+                .map(|(addr, _)| operator(addr))
+                .collect();
+            heights.keep(|operator| operators.contains(operator));
+            let locator = heights.locator();
+            let heights = &*heights;
+            for (addr, node) in nodes.iter_mut() {
+                if !node.holdable(addr) || !held(addr) {
+                    continue;
+                }
+                // Still connected, so not forgotten, even while no height comes.
+                node.last_connected = Some(now);
+                if due(node.asked_at.max(node.last_version), ASK_ADDRS_INTERVAL) {
+                    node.asked_at = Some(now);
+                    requests.push((*addr, Message::GetAddr));
+                }
+                let asked = node.asked_height.as_ref().map(|(at, ..)| *at);
+                if !locator.is_empty() && due(asked, ASK_HEIGHT_INTERVAL) {
+                    requests.extend(ask_height(*addr, node, heights, now, false));
+                }
             }
         }
+        // Queued, not awaited: a node that stops reading must not stall the crawl.
+        for (addr, message) in requests {
+            let _ = self.unicast(addr, message);
+        }
+    }
+
+    /// Takes the node lock alone, so call it without the heights lock.
+    fn is_holdable(&self, addr: SocketAddr) -> bool {
+        let nodes = self.known_network.nodes.read();
+        nodes.get(&addr).is_some_and(|node| node.holdable(&addr))
+    }
+
+    /// As `is_holdable`, and the node's blocks count toward ours.
+    fn shapes_heights(&self, addr: SocketAddr) -> bool {
+        let nodes = self.known_network.nodes.read();
+        nodes
+            .get(&addr)
+            .is_some_and(|node| node.holdable(&addr) && node.shapes_heights())
+    }
+
+    /// Takes a held node's reply to a headers request as its height. Returns false for a node
+    /// behind by more than a reply: only a new Version says where.
+    fn read_height(&self, source: SocketAddr, headers: &[Header]) -> bool {
+        let mut heights = self.heights.lock();
+        let mut nodes = self.known_network.nodes.write();
+        let Some(node) = nodes.get_mut(&source).filter(|node| node.holdable(&source)) else {
+            return true;
+        };
+        let Some((at, locator, _)) = node
+            .asked_height
+            .as_ref()
+            .filter(|(.., generation)| *generation == heights.generation)
+        else {
+            return true;
+        };
+        let counts = node.shapes_heights();
+        let reply = heights.read(operator(&source), headers, locator, counts);
+        // Its Version is seconds old, so both numbers are for the same block.
+        let first = std::mem::take(&mut node.height_is_fresh) && at.elapsed() < VOTE_WINDOW;
+        let height = match reply {
+            Reply::Tip(number) => {
+                if let Some(said) = node.start_height.filter(|_| first && counts) {
+                    heights.vote(operator(&source), said, number);
+                }
+                heights.height(number)
+            }
+            Reply::Behind => return false,
+            Reply::Unclear => None,
+        };
+        if let Some(height) = height {
+            node.saw_height(height, Utc::now());
+        }
+        true
     }
 
     /// Attempts to connect the crawler to the given address.
@@ -161,6 +244,31 @@ impl Crawler {
     }
 }
 
+/// The headers request for a node, or `None` while there is no block to ask with. Zebra drops a
+/// peer that asks with a version other than the negotiated one. `after_version` marks the request
+/// sent right after the node's Version, whose reply can vote on the offset.
+fn ask_height(
+    addr: SocketAddr,
+    node: &mut KnownNode,
+    heights: &Heights,
+    now: Instant,
+    after_version: bool,
+) -> Option<(SocketAddr, Message)> {
+    let theirs = node.protocol_version?.0;
+    let locator = heights.locator();
+    if locator.is_empty() {
+        return None;
+    }
+    let hashes = locator.iter().map(|(_, hash)| *hash).collect();
+    node.asked_height = Some((now, locator, heights.generation));
+    node.height_is_fresh = after_version;
+    let request = LocatorHashes {
+        version: ProtocolVersion(theirs.min(NU8_PROTOCOL_VERSION)),
+        ..LocatorHashes::new(hashes, Hash::zeroed())
+    };
+    Some((addr, Message::GetHeaders(request)))
+}
+
 #[async_trait::async_trait]
 impl Handshake for Crawler {
     // Set handshake timeout (must be generous for international nodes and Zebra's delayed Version)
@@ -175,8 +283,10 @@ impl Handshake for Crawler {
             Version::new(conn_addr, own_listening_addr).with_version(NU8_PROTOCOL_VERSION);
         own_version.user_agent = VarStr(self.user_agent.clone());
         // The crawler serves no blocks, and says so. Zebra then asks other peers for them.
-        own_version.services = 0;
-        own_version.addr_from.services = 0;
+        if self.hold {
+            own_version.services = 0;
+            own_version.addr_from.services = 0;
+        }
         framed_stream.send(Message::Version(own_version)).await?;
 
         // Here should be waiting for remote version message but as some nodes don't send it
@@ -189,8 +299,9 @@ impl Handshake for Crawler {
 
 #[async_trait::async_trait]
 impl Reading for Crawler {
-    // Bounds what one peer can have waiting.
-    const MESSAGE_QUEUE_DEPTH: usize = 16;
+    // Bounds what one peer can have waiting. A message past it is dropped, and the connection kept,
+    // so it leaves room for the burst after a Version.
+    const MESSAGE_QUEUE_DEPTH: usize = 8;
 
     type Message = Message;
     type Codec = MessageCodec;
@@ -222,7 +333,8 @@ impl Reading for Crawler {
                 // In theory, zero length addr response has no sense but it's not
                 // forbidden by the standard so we should handle it. (that's why there is len == 1
                 // condition preventing address comparision to source when len would be 0).
-                if !self.hold && (len > 1 || (len == 1 && addr.addrs[0].addr != source)) {
+                let held = self.hold && self.is_holdable(source);
+                if !held && (len > 1 || (len == 1 && addr.addrs[0].addr != source)) {
                     self.node().disconnect(source).await;
                     self.known_network
                         .set_node_state(source, ConnectionState::Disconnected);
@@ -233,6 +345,19 @@ impl Reading for Crawler {
             }
             Message::GetAddr => {
                 let _ = self.unicast(source, Message::Addr(Addr::empty()))?.await;
+            }
+            Message::Headers(headers) if self.hold => {
+                if !self.read_height(source, &headers.headers) {
+                    self.node().disconnect(source).await;
+                }
+            }
+            // A node announces a new block alone in its message.
+            Message::Inv(inv) if self.hold => {
+                if let [InvHash::Block(hash)] = inv.inventory[..] {
+                    if self.shapes_heights(source) {
+                        self.heights.lock().shown(operator(&source), hash);
+                    }
+                }
             }
             Message::GetHeaders(_) => {
                 let _ = self
@@ -274,6 +399,22 @@ impl Reading for Crawler {
                 // Extra background: Sending GetAddr message was moved to this place,
                 // and it's not sent anymore directly from the main module.
                 let _ = self.unicast(source, Message::GetAddr)?.await;
+
+                if self.hold {
+                    let request = {
+                        let heights = self.heights.lock();
+                        let mut nodes = self.known_network.nodes.write();
+                        nodes
+                            .get_mut(&source)
+                            .filter(|node| node.holdable(&source))
+                            .and_then(|node| {
+                                ask_height(source, node, &heights, Instant::now(), true)
+                            })
+                    };
+                    if let Some((_, message)) = request {
+                        let _ = self.unicast(source, message)?.await;
+                    }
+                }
             }
             _ => {}
         }
@@ -296,7 +437,10 @@ impl Disconnect for Crawler {
     /// Records peers that close the connection before they send their Version message.
     async fn handle_disconnect(&self, addr: SocketAddr) {
         if let Some(known_node) = self.known_network.nodes.write().get_mut(&addr) {
-            if let Some(at) = known_node.last_version.filter(|_| known_node.answered_dial()) {
+            if let Some(at) = known_node
+                .last_version
+                .filter(|_| known_node.answered_dial())
+            {
                 debug!(parent: self.node().span(), "session {} lasted {}s", addr, at.elapsed().as_secs());
             }
             if !known_node.answered_dial() {
@@ -310,7 +454,7 @@ impl Disconnect for Crawler {
 
 #[cfg(test)]
 mod tests {
-    use ziggurat_zcash::protocol::payload::addr::NetworkAddr;
+    use ziggurat_zcash::protocol::payload::{addr::NetworkAddr, block::Block};
 
     use tokio_util::codec::{Decoder, Encoder};
 
@@ -327,7 +471,7 @@ mod tests {
             Reading::codec(&crawler, addr, ConnectionSide::Initiator).decode(&mut bytes)
         };
         assert!(read(MAX_ADDRS_PER_MESSAGE).unwrap().is_some());
-        assert!(read(3 * MAX_ADDRS_PER_MESSAGE).is_err());
+        assert!(read(9 * MAX_ADDRS_PER_MESSAGE).is_err());
     }
 
     #[tokio::test]
@@ -381,5 +525,27 @@ mod tests {
         assert_eq!(node.user_agent.unwrap().0.len(), 2 * MAX_USER_AGENT_CHARS);
         assert!(node.clock_offset_s.unwrap().abs() <= 1);
         assert!(crawler.known_network.gossip.read()[&source].contains_key(&other));
+    }
+
+    #[test]
+    fn only_the_request_right_after_a_version_can_vote() {
+        let addr: SocketAddr = "1.2.3.4:8233".parse().unwrap();
+        let mut heights = Heights::default();
+        let mut node = KnownNode {
+            protocol_version: Some(ProtocolVersion(NU8_PROTOCOL_VERSION)),
+            ..Default::default()
+        };
+        assert!(ask_height(addr, &mut node, &heights, Instant::now(), true).is_none());
+        assert!(!node.height_is_fresh);
+
+        let block = Block::testnet_1().header.double_sha256().unwrap();
+        for operator in 0..3 {
+            heights.shown([operator; 16], block);
+        }
+        assert!(ask_height(addr, &mut node, &heights, Instant::now(), true).is_some());
+        assert!(node.height_is_fresh);
+        // No reply came, and the next request is minutes after the Version.
+        assert!(ask_height(addr, &mut node, &heights, Instant::now(), false).is_some());
+        assert!(!node.height_is_fresh);
     }
 }
